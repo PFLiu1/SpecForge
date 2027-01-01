@@ -34,7 +34,7 @@ SCHEMA_VERSION = 1
 
 RunMode = Literal["online", "offline"]
 DraftStrategyName = Literal[
-    "eagle3", "dflash", "domino", "dspark", "peagle", "mtp", "longspark"
+    "eagle3", "dflash", "domino", "dspark", "longspark", "dspine", "peagle", "mtp"
 ]
 # Tagged union for the EAGLE3 target feature. The *strategy* owns the
 # projection so the trainer core stays branch-free:

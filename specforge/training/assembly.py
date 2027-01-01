@@ -28,16 +28,23 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import warnings
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 from specforge.algorithms.contracts import FeatureMode
 from specforge.algorithms.registry import AlgorithmRegistration
 from specforge.config import Config
-from specforge.training.provenance import (
-    model_resume_provenance as _model_resume_provenance,
+from specforge.data.cache import (
+    data_file_fingerprint,
+    tokenized_dataset_cache_key,
+    tokenizer_chat_template_hash,
 )
+
+if TYPE_CHECKING:
+    from specforge.distributed import Topology
+    from specforge.training.contracts import TrainingRuntime
 
 
 @dataclass
@@ -108,25 +115,6 @@ def _device():
     return get_local_device()
 
 
-def _load_draft(cfg: Config, algorithm: AlgorithmRegistration):
-    """Construct the configured draft model without any legacy trainer code."""
-    from specforge.modeling.draft.registry import resolve_draft
-    from specforge.training.model_loading import resolve_draft_config
-
-    provider = algorithm.providers.model
-    draft_config = resolve_draft_config(cfg, provider=provider.draft_config)
-    draft_model = provider.build_draft(cfg, draft_config)
-    architecture = provider.draft_config.architecture
-    expected_type = resolve_draft(architecture)
-    if not isinstance(draft_model, expected_type):
-        raise ValueError(
-            f"training.strategy={algorithm.name!r} requires {architecture}, but "
-            f"the resolved draft config builds "
-            f"{type(draft_model).__name__}"
-        )
-    return draft_config, draft_model
-
-
 def _load_text_tokenizer(cfg: Config):
     """Load tokenizer tooling used by current built-in text providers."""
     if cfg.model.input_modality != "text":
@@ -176,105 +164,80 @@ def _load_input_tools(
     return _load_text_tokenizer(cfg)
 
 
-def build_model_bundle(cfg: Config, *, algorithm: AlgorithmRegistration) -> ModelBundle:
-    """Build the method-specific composite model and frozen target pieces."""
+def build_model_bundle(
+    cfg: Config, *, algorithm: AlgorithmRegistration, topology: Topology
+) -> ModelBundle:
+    """Build the resolved canonical model, objective and frozen target pieces."""
+    return algorithm.providers.model.build_bundle(cfg, algorithm, topology)
+
+
+def _training_runtime(cfg: Config) -> TrainingRuntime:
+    """The runtime that trains this run's draft, and its precision: decided here."""
     import torch
 
-    from specforge.modeling.target.target_utils import load_target_config
-    from specforge.modeling.target.target_utils import (
-        target_hidden_size as resolve_target_hidden_size,
+    from specforge.training.contracts import TrainingRuntime
+
+    gradient_dtype = (
+        getattr(torch, cfg.training.gradient_dtype)
+        if cfg.training.gradient_dtype is not None
+        else None
     )
-    from specforge.modeling.target.target_utils import (
-        target_vocab_size as resolve_target_vocab_size,
+    return TrainingRuntime.resolve(
+        cfg.training.runtime_name,
+        model_dtype=getattr(torch, cfg.model.torch_dtype),
+        sharding_strategy=cfg.training.fsdp_sharding,
+        gradient_dtype=gradient_dtype,
+        named=cfg.training.runtime is not None,
+        replica_check_interval=cfg.training.replica_check_interval,
     )
 
-    provider = algorithm.providers.model
-    draft_config, draft_model = _load_draft(cfg, algorithm)
-    needs_input_tools = provider.needs_input_tools(cfg, draft_model)
-    input_tools = _load_input_tools(cfg, algorithm) if needs_input_tools else None
-    target_config = load_target_config(
-        cfg.model.target_model_path,
-        cache_dir=cfg.model.cache_dir,
-        trust_remote_code=cfg.model.trust_remote_code,
-    )
-    target_hidden_size = resolve_target_hidden_size(target_config)
-    target_vocab_size = resolve_target_vocab_size(target_config)
-    draft_vocab_size = int(
-        getattr(draft_config, "draft_vocab_size", draft_config.vocab_size)
-    )
 
-    parts = provider.build_training_model(
-        cfg, draft_model, draft_config, target_config, input_tools
+def _warn_previous_runtime(cfg: Config, topology: Topology) -> None:
+    """Say once per run that ``fsdp`` is on its way out, and what keeps a run on it."""
+    if cfg.training.runtime != "fsdp" or topology.rank != 0:
+        return
+    notice = (
+        "training.runtime=fsdp is the previous runtime and is planned for removal. "
     )
-    if cfg.mode == "online" and parts.capture_layers is None:
-        parts.capture_layers = provider.resolve_capture_layers(
-            cfg, draft_config, target_config
+    if cfg.training.optimizer_cpu_offload:
+        notice += (
+            "This run stays on it for training.optimizer_cpu_offload, which fsdp2 "
+            "does not support yet."
         )
+    else:
+        notice += (
+            "It stays for platforms fsdp2 is not validated on yet (TPU, Ascend NPU, "
+            "ROCm) and for runs that continue an fsdp checkpoint; a new run "
+            "elsewhere can leave training.runtime unset."
+        )
+    warnings.warn(notice, FutureWarning)
 
-    # Keep the composite and target parts bf16 while avoiding accidental target
-    # gradients. The optimizer still receives the strategy's trainable module.
-    if parts.target_head is not None and isinstance(parts.target_head, torch.nn.Module):
-        parts.target_head.requires_grad_(False)
 
-    return ModelBundle(
-        model=parts.model,
-        draft_model=draft_model,
-        draft_config=draft_config,
-        input_tools=input_tools,
-        target_head=parts.target_head,
-        target_hidden_size=target_hidden_size,
-        target_vocab_size=target_vocab_size,
-        draft_vocab_size=draft_vocab_size,
-        capture_layers=parts.capture_layers,
-        # This mapping also carries the provider-bound checkpoint policy. It is
-        # forwarded unchanged through every trainer-bearing topology.
-        strategy_kwargs=algorithm.providers.step.bind_runtime(
-            cfg,
-            draft_model,
-            parts.model,
-            model_provenance=_model_resume_provenance(
-                cfg,
-                draft_config,
-                target_config,
-                capture_layers=parts.capture_layers,
-            ),
-        ),
+def _optimizer_spec(cfg: Config):
+    from specforge.training.contracts import OptimizerSpec
+
+    t = cfg.training
+    return OptimizerSpec(
+        kind=t.optimizer,
+        lr=t.learning_rate,
+        weight_decay=t.weight_decay,
+        param_group_policy=t.param_group_policy,
+        offload_master=t.optimizer_cpu_offload,
+        extra=dict(t.optimizer_options),
     )
 
 
-class _ConfiguredOptimizerFactory:
-    def __init__(self, cfg: Config) -> None:
-        self.cfg = cfg
-        self.total_steps = cfg.training.total_steps or cfg.training.max_steps
+def _scheduler_spec(cfg: Config):
+    from specforge.training.contracts import SchedulerSpec
 
-    def configure_total_steps(self, total_steps: int) -> None:
-        if self.total_steps is None:
-            self.total_steps = total_steps
-        elif self.total_steps != total_steps:
-            raise ValueError(
-                "optimizer/controller schedule mismatch: "
-                f"{self.total_steps} != {total_steps}"
-            )
-
-    def __call__(self, draft_module):
-        from specforge.optimizer import BF16Optimizer
-
-        if self.total_steps is None:
-            raise RuntimeError("optimizer total_steps was not resolved before assembly")
-        t = self.cfg.training
-        return BF16Optimizer(
-            draft_module,
-            lr=t.learning_rate,
-            max_grad_norm=t.max_grad_norm,
-            warmup_ratio=t.warmup_ratio,
-            lr_scheduler=t.lr_scheduler,
-            total_steps=self.total_steps,
-            offload_master=t.optimizer_cpu_offload,
-        )
-
-
-def _optimizer_factory(cfg: Config):
-    return _ConfiguredOptimizerFactory(cfg)
+    t = cfg.training
+    return SchedulerSpec(
+        kind=t.lr_scheduler,
+        total_steps=t.total_steps or t.max_steps,
+        warmup_ratio=t.warmup_ratio,
+        min_lr_ratio=t.min_lr_ratio,
+        extra=dict(t.lr_scheduler_options),
+    )
 
 
 def _logger(metrics, step):
@@ -332,44 +295,75 @@ def _close_configured_logger(logger) -> None:
 
 
 def _tokenizer_chat_template_hash(tokenizer) -> Optional[str]:
-    """Hash the tokenizer's effective chat template so cached tokenizations
-    are invalidated when the model repository updates its template."""
-    template = getattr(tokenizer, "chat_template", None)
-    if not template:
-        return None
-    return hashlib.sha256(str(template).encode("utf-8")).hexdigest()[:12]
+    return tokenizer_chat_template_hash(tokenizer)
+
+
+def build_media_options(cfg: Config, algorithm, draft_config, expansion_rules):
+    """What capture servers need to check this run's prompts after expansion."""
+    from specforge.inference.adapters.media_capture import MediaCaptureOptions
+
+    protocol = draft_config.spec_config.protocol
+    return MediaCaptureOptions(
+        expansion_rules=expansion_rules,
+        max_length=cfg.data.max_length,
+        min_loss_tokens=algorithm.providers.model.minimum_loss_tokens(
+            cfg, draft_config
+        ),
+        min_anchor=protocol.min_anchor,
+        anchor_span=protocol.anchor_span,
+    )
+
+
+def resolve_run_media(cfg: Config, algorithm, draft_config, tokenizer):
+    """Return ``(MediaSupport, MediaCaptureOptions)``, or Nones for a text-only run."""
+    if not cfg.data.media_kinds:
+        return None, None
+    from specforge.checkpoint.resolve import read_json, resolve_directory
+    from specforge.data.media import check_media_rendering, resolve_media_support
+    from specforge.data.preprocessing import build_parser
+
+    target = resolve_directory(
+        cfg.model.target_model_path, cache_dir=cfg.model.cache_dir, config_only=True
+    )
+    canonical_kinds = sorted(cfg.data.media_kinds)
+    support, rules = resolve_media_support(
+        read_json(target / "config.json")["model_type"], tokenizer, canonical_kinds
+    )
+    check_media_rendering(build_parser(tokenizer, cfg.data.chat_template), support)
+    return support, build_media_options(cfg, algorithm, draft_config, rules)
 
 
 def _prompt_cache_key(
     cfg: Config, *, tokenizer=None, path: Optional[str] = None
 ) -> str:
     source_path = path or cfg.data.prompts_path or cfg.data.train_data_path
-    content_hash = None
-    if source_path and os.path.isfile(source_path):
-        source_hasher = hashlib.sha256()
-        with open(source_path, "rb") as source_file:
-            for chunk in iter(lambda: source_file.read(8 * 1024 * 1024), b""):
-                source_hasher.update(chunk)
-        content_hash = source_hasher.hexdigest()
-
-    identity = {
-        "path": source_path,
-        "content_hash": content_hash,
-        "max_length": cfg.data.max_length,
-        "chat_template": cfg.data.chat_template,
-        "tokenizer_chat_template_hash": _tokenizer_chat_template_hash(tokenizer),
-        "is_preformatted": cfg.data.is_preformatted,
-        "train_only_last_turn": cfg.data.train_only_last_turn,
-        "max_prompts": cfg.data.max_prompts,
-        "target_model": cfg.model.target_model_path,
-        "draft_config": cfg.model.draft_model_config,
-        "draft_checkpoint": cfg.model.draft_checkpoint_path,
-        "draft_num_hidden_layers": cfg.model.draft_num_hidden_layers,
-        "draft_block_size": cfg.model.draft_block_size,
-        "strategy": cfg.training.strategy,
-        "input_modality": cfg.model.input_modality,
-    }
-    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    fingerprint = (
+        data_file_fingerprint(source_path)
+        if source_path and os.path.isfile(source_path)
+        else None
+    )
+    return tokenized_dataset_cache_key(
+        data_path=source_path,
+        file_fingerprint=fingerprint,
+        target_model_path=cfg.model.target_model_path,
+        chat_template=cfg.data.chat_template,
+        tokenizer=tokenizer,
+        max_length=cfg.data.max_length,
+        is_preformatted=cfg.data.is_preformatted,
+        train_only_last_turn=cfg.data.train_only_last_turn,
+        preselected_samples=cfg.data.max_prompts,
+        extra={
+            "draft_config": cfg.draft,
+            "strategy": cfg.training.objective,
+            "input_modality": cfg.model.input_modality,
+            # left out for text-only runs, so their existing caches stay valid
+            **(
+                {"media_kinds": sorted(cfg.data.media_kinds)}
+                if cfg.data.media_kinds
+                else {}
+            ),
+        },
+    )
 
 
 def _prepare_prompts(
@@ -380,6 +374,7 @@ def _prepare_prompts(
     draft_config,
     path: Optional[str] = None,
     cache_key: Optional[str] = None,
+    media_support=None,
 ) -> Sequence[dict]:
     """Prepare one prompt source with an optional path/cache namespace override.
 
@@ -418,6 +413,7 @@ def _prepare_prompts(
         min_loss_tokens=min_loss_tokens,
         max_prompts=cfg.data.max_prompts,
         loss_mask_filter=algorithm.providers.model.loss_mask_filter,
+        media_support=media_support,
     )
 
 
@@ -431,9 +427,17 @@ def _install_dataset_vocab_mapping(
     """Build, cache, and install one deterministic EAGLE vocabulary map."""
     if (
         cfg.model.vocab_mapping_path
+        or (
+            hasattr(bundle.draft_model, "vocabulary")
+            and bool(bundle.draft_model.vocabulary.ready)
+        )
         or bundle.draft_vocab_size == bundle.target_vocab_size
     ):
         return
+
+    import torch
+
+    from specforge.data.preprocessing import get_or_build_vocab_mapping_from_counts
 
     key = hashlib.sha256(
         (
@@ -441,36 +445,21 @@ def _install_dataset_vocab_mapping(
             f"{bundle.draft_vocab_size}"
         ).encode()
     ).hexdigest()
-    directory = os.path.join(cfg.data.cache_dir, "vocab_mapping")
-    os.makedirs(directory, exist_ok=True)
-    path = os.path.join(directory, f"{key}.pt")
-    if os.path.exists(path):
-        bundle.draft_model.load_vocab_mapping(path)
-        return
-
-    import torch
-
-    from specforge.data.preprocessing import process_token_dict_to_mappings
-
-    d2t, t2d = process_token_dict_to_mappings(
-        counts,
-        bundle.draft_vocab_size,
-        bundle.target_vocab_size,
-    )
-
     # Every rank derives the same mapping and installs it directly, so training
     # does not depend on a shared cache filesystem. Rank 0 alone persists the
     # reusable cache file, avoiding concurrent torch.save writes.
-    bundle.draft_model.d2t.copy_(d2t)
-    bundle.draft_model.t2d.copy_(t2d)
-    bundle.draft_model.vocab_mapping_loaded = True
     distributed = (
         torch.distributed.is_available() and torch.distributed.is_initialized()
     )
-    if not distributed or torch.distributed.get_rank() == 0:
-        temporary = f"{path}.{os.getpid()}.tmp"
-        torch.save({"d2t": d2t, "t2d": t2d}, temporary)
-        os.replace(temporary, path)
+    d2t, t2d = get_or_build_vocab_mapping_from_counts(
+        counts,
+        target_vocab_size=bundle.target_vocab_size,
+        draft_vocab_size=bundle.draft_vocab_size,
+        cache_dir=os.path.join(cfg.data.cache_dir, "vocab_mapping"),
+        cache_key=key,
+        save=not distributed or torch.distributed.get_rank() == 0,
+    )
+    bundle.draft_model.vocabulary.load_mapping(t2d=t2d, d2t=d2t)
 
 
 def _ensure_offline_vocab_mapping(
@@ -483,6 +472,10 @@ def _ensure_offline_vocab_mapping(
         return
     if (
         cfg.model.vocab_mapping_path
+        or (
+            hasattr(bundle.draft_model, "vocabulary")
+            and bool(bundle.draft_model.vocabulary.ready)
+        )
         or bundle.draft_vocab_size == bundle.target_vocab_size
     ):
         return
@@ -521,7 +514,7 @@ def _dataloader_num_workers(cfg: Config, algorithm: AlgorithmRegistration) -> in
         dataloader_num_workers = (
             algorithm.providers.model.default_dataloader_num_workers
         )
-    return dataloader_num_workers
+    return 4 if dataloader_num_workers is None else dataloader_num_workers
 
 
 def _profiling_options(cfg: Config):
@@ -540,6 +533,7 @@ def _common_launch_kwargs(
     bundle: ModelBundle,
     algorithm: AlgorithmRegistration,
     *,
+    topology: Topology,
     logger=_logger,
 ) -> Dict[str, Any]:
     t = cfg.training
@@ -552,7 +546,10 @@ def _common_launch_kwargs(
     return dict(
         algorithm=algorithm,
         modality=cfg.model.input_modality,
-        optimizer_factory=_optimizer_factory(cfg),
+        optimizer_spec=_optimizer_spec(cfg),
+        scheduler_spec=_scheduler_spec(cfg),
+        max_grad_norm=t.max_grad_norm,
+        runtime=_training_runtime(cfg),
         run_id=cfg.run_id,
         output_dir=cfg.output_dir,
         batch_size=t.batch_size,
@@ -565,9 +562,9 @@ def _common_launch_kwargs(
         logger=logger,
         log_interval=t.log_interval,
         strategy_kwargs=bundle.strategy_kwargs,
-        tp_size=t.tp_size,
-        sp_ulysses_size=t.sp_ulysses_size,
-        sp_ring_size=t.sp_ring_size,
+        topology=topology,
+        fsdp_sharding=t.fsdp_sharding,
+        ddp_bucket_cap_mb=t.ddp_bucket_cap_mb,
         dataloader_num_workers=_dataloader_num_workers(cfg, algorithm),
         profiling_options=_profiling_options(cfg),
     )
@@ -577,25 +574,32 @@ def build_training_run(
     cfg: Config,
     *,
     algorithm: AlgorithmRegistration,
+    topology: Optional[Topology] = None,
 ) -> TrainingRun:
     """Assemble one validated run from an already-resolved algorithm.
 
     Offline training may run in one process or with a disaggregated feature
     source.  Online training is always disaggregated and captures through
     external SGLang servers; colocated online execution is intentionally absent.
+    ``topology`` is the job's shape; only a producer runs without one.
     """
-
-    if algorithm.name != cfg.training.strategy:
-        raise ValueError(
-            "resolved algorithm does not match training.strategy: "
-            f"{algorithm.name!r} != {cfg.training.strategy!r}"
-        )
 
     t = cfg.training
     if t.role != "producer":
-        import torch.distributed as dist
-
-        cfg.validate_world_size(dist.get_world_size() if dist.is_initialized() else 1)
+        if topology is None:
+            raise ValueError(
+                "training needs the job's topology from init_distributed; "
+                "only a producer runs without one"
+            )
+        cfg.validate_world_size(topology.world_size)
+        configured = (t.tp_size, t.sp_ulysses_size, t.sp_ring_size)
+        built = (topology.tp_size, topology.sp_ulysses_size, topology.sp_ring_size)
+        if built != configured:
+            raise ValueError(
+                f"the topology has (tp, ulysses, ring) = {built} but the run "
+                f"configures {configured}"
+            )
+        _warn_previous_runtime(cfg, topology)
 
     if cfg.mode == "online" and cfg.deployment.mode != "disaggregated":
         raise ValueError(
@@ -612,8 +616,9 @@ def build_training_run(
             return build_disaggregated_run(
                 cfg,
                 algorithm=algorithm,
+                topology=topology,
                 build_model_bundle=lambda run_cfg: build_model_bundle(
-                    run_cfg, algorithm=algorithm
+                    run_cfg, algorithm=algorithm, topology=topology
                 ),
                 preflight_model_bundle=lambda run_cfg: preflight_draft_kernels(
                     run_cfg, algorithm=algorithm
@@ -624,7 +629,10 @@ def build_training_run(
                     algorithm=algorithm,
                     **kwargs,
                 ),
-                optimizer_factory=_optimizer_factory,
+                resolve_media=lambda run_cfg, draft_config, tokenizer: (
+                    resolve_run_media(run_cfg, algorithm, draft_config, tokenizer)
+                ),
+                training_runtime=_training_runtime,
                 logger=run_logger,
             )
         except BaseException:
@@ -634,7 +642,7 @@ def build_training_run(
     if cfg.mode != "offline":
         raise ValueError("colocated execution supports offline training only")
 
-    bundle = build_model_bundle(cfg, algorithm=algorithm)
+    bundle = build_model_bundle(cfg, algorithm=algorithm, topology=topology)
     from specforge.launch import build_offline_runtime
 
     _ensure_offline_vocab_mapping(cfg, bundle, algorithm)
@@ -645,16 +653,17 @@ def build_training_run(
             eval_hidden_states_path=cfg.data.eval_hidden_states_path or None,
             draft_model=bundle.model,
             target_head=bundle.target_head,
-            ttt_length=t.ttt_length,
+            ttt_length=t.objective_options.get("ttt_length", 7),
             max_len=cfg.data.max_length,
             num_epochs=t.num_epochs,
             use_usp_preprocess=(t.attention_backend == "usp"),
             seed=t.seed,
-            resume_from=t.resume_from,
+            resume_from=cfg.resume_path,
             **_common_launch_kwargs(
                 cfg,
                 bundle,
                 algorithm,
+                topology=topology,
                 logger=run_logger,
             ),
         )

@@ -1,83 +1,226 @@
 # Benchmarking inference serving
 
-Use `benchmarks/bench_eagle3.py` to compare EAGLE3 serving configurations and
-dataset quality. Use `specforge benchmark` to measure any existing
-SGLang deployment without assuming a particular speculative algorithm.
+`specforge benchmark` measures an SGLang server on one or more tasks and
+reports output throughput and acceptance length. It can measure a server you
+already started, or launch one server per speculative-decoding configuration
+and sweep a matrix.
 
-| Runner | Server lifecycle | Measurements | Output |
-| --- | --- | --- | --- |
-| `python benchmarks/bench_eagle3.py` | Launches SGLang per configuration or uses an existing server | Latency, output throughput, acceptance length, and dataset accuracy when available | Timestamped JSON under `--output-dir` |
-| `specforge benchmark` | Uses an existing SGLang server | Aggregate output throughput, acceptance length, and verification count when reported by SGLang | Console and optional `--output-json` |
+## Quick start
 
-## EAGLE3 benchmark matrix
-
-### Launch SGLang for each configuration
-
-```bash
-python benchmarks/bench_eagle3.py \
-  --model-path meta-llama/Llama-3.1-8B-Instruct \
-  --speculative-draft-model-path /path/to/exported-draft \
-  --port 30000 \
-  --trust-remote-code \
-  --mem-fraction-static 0.8 \
-  --tp-size 1 \
-  --attention-backend fa3 \
-  --config-list 1,0,0,0 1,3,1,4 \
-  --benchmark-list mtbench gsm8k:5 ceval:5:accountant \
-  --dtype bfloat16
-```
-
-- `--config-list` uses `batch-size,num-steps,topk,num-draft-tokens`; `1,0,0,0` is a target-only baseline.
-- `--benchmark-list` uses `name[:num-prompts[:subset,...]]`.
-- Supported datasets are AIME, C-Eval, FinanceQA, GPQA, GSM8K, HumanEval, LiveCodeBench, MATH-500, MBPP, MMLU, MMStar, MT-Bench, and SimpleQA.
-- The runner starts a fresh server for each configuration, runs every requested dataset, flushes the cache between datasets, and writes results under `--output-dir`.
-
-### Use an existing SGLang server
-
-```bash
-python benchmarks/bench_eagle3.py \
-  --model-path meta-llama/Llama-3.1-8B-Instruct \
-  --port 30000 \
-  --config-list 1,3,1,4 \
-  --benchmark-list mtbench:5 gsm8k:5 humaneval:5 math500:5 \
-  --skip-launch-server
-```
-
-With `--skip-launch-server`, the runner does not change the server's speculative settings. The first `--config-list` entry supplies only the request batch size.
-
-## General SGLang benchmark
-
-The existing-server runner supports target-only and speculative deployments on
-GSM8K, MATH-500, HumanEval, MBPP, and MT-Bench.
+Measure a running server:
 
 ```bash
 specforge benchmark \
   --model Qwen/Qwen3-8B \
-  --dataset gsm8k \
   --base-url http://127.0.0.1:30000 \
-  --num-prompts 1024 \
-  --concurrency 16 \
-  --output-json ./qwen3-8b-gsm8k.json
+  --task gsm8k:200 --task mtbench \
+  --concurrency 16
 ```
 
-- Start SGLang with the target-only or speculative configuration you want to measure; this command does not launch or reconfigure the server.
-- The runner flushes the server cache, runs one concurrency-sized warmup batch, excludes warmup from the measurement, and then sends `--num-prompts` requests.
-- The report includes output-token throughput and includes average acceptance length and speculative verification count when SGLang returns those fields.
+Sweep target-only and speculative configurations from a config file (see
+`examples/benchmarks/eagle3_matrix.yaml` for EAGLE3 and
+`examples/benchmarks/dflash_matrix.yaml` for DFlash/DFlash2/DSpark):
+
+```bash
+specforge benchmark --config examples/benchmarks/eagle3_matrix.yaml
+specforge benchmark --config examples/benchmarks/dflash_matrix.yaml \
+  draft_model=/path/to/exported-dflash-draft
+```
+
+Every run prints a summary table and writes a JSON report to
+`output.dir/<output.name>_<timestamp>.json`.
+
+```text
+config              task            samples  failed     tokens      tok/s  accept_macro  accept_micro
+-----------------------------------------------------------------------------------------------------
+baseline            gsm8k               200       0      61234      812.3             -             -
+eagle3-s3-k1-d4     gsm8k               200       0      61102     2154.7         3.485         3.412
+```
+
+## Configuration
+
+A benchmark is one validated config. Load it from YAML or JSON with `--config`,
+set the common fields with flags, and adjust anything else with dotted
+`section.field=value` overrides; later sources win in that order.
+
+```yaml
+model: meta-llama/Llama-3.1-8B-Instruct
+draft_model: /path/to/exported-draft
+
+tasks:
+  - name: mtbench
+  - name: gsm8k
+    num_samples: 200
+  - name: ceval
+    num_samples: 50
+    subset: [accountant, law]
+
+server:
+  launch: true
+  base_url: http://127.0.0.1:30000
+  args: [--tp-size, "1", --mem-fraction-static, "0.8", --attention-backend, fa3]
+
+matrix:
+  - {label: baseline}
+  - {steps: 3, topk: 1, draft_tokens: 4}
+  - {steps: 5, topk: 4, draft_tokens: 8, batch_size: 8}
+
+sampling:
+  temperature: 0.0
+  max_new_tokens: 2048
+
+concurrency: 1
+output:
+  dir: ./benchmark_results
+  name: llama3.1-8b-eagle3
+```
+
+| Section | Fields |
+| --- | --- |
+| top level | `model` (tokenizer, chat template, served model), `draft_model`, `concurrency`, `warmup`, `enable_thinking`, `trust_remote_code`, `seed`, `plugins` |
+| `tasks[]` | `name`, `num_samples`, `subset`, `max_new_tokens`, `path` (for `jsonl` / file-backed tasks), `options` (task-specific kwargs) |
+| `server` | `base_url`, `launch`, `launch_timeout_seconds`, `request_timeout_seconds`, `reasoning_parser` (`--reasoning-parser` for launched servers), `args` (verbatim `sglang.launch_server` flags), `env` |
+| `matrix[]` | `label`, `batch_size`, `algorithm` (`EAGLE`, `EAGLE3`, `DFLASH`, `DSPARK`), `draft_model` (per-entry override), `steps`, `topk`, `draft_tokens` (EAGLE-family), `block_size` (DFlash/DSpark), `args` (per-entry SGLang flags); an entry without `algorithm`/`steps` is the target-only baseline |
+| `sampling` | `temperature`, `top_p`, `top_k` (default `-1`, disabled; `1` is greedy at any temperature), `max_new_tokens` (global override replacing each task's default when set; per-task `tasks[].max_new_tokens` still wins) |
+| `output` | `dir`, `name` |
+
+`matrix` requires `server.launch: true` (setting `matrix` with `server.launch: false`
+is rejected). A running server is measured as-is and its rows are labeled `server`;
+the benchmark never changes a server it did not start.
+
+On the command line, `--task NAME[:N[:SUBSET,...]]` is repeatable and replaces
+the file's task list, so `--task ceval:50:accountant,law` is the same as the
+YAML entry above. `--list-tasks` prints the registry.
+
+## Tasks
+
+Built-in tasks provide prompt distributions across math reasoning, coding,
+multiple-choice QA, multimodal inputs, and multi-turn conversations:
+
+| Task | Dataset | Prompt workload |
+| --- | --- | --- |
+| `gsm8k` | openai/gsm8k test | grade-school math reasoning |
+| `math500` | HuggingFaceH4/MATH-500 | competition math reasoning |
+| `aime` | Maxwell-Jia/AIME_2024 | olympiad math (32k-token cap) |
+| `humaneval` | openai/openai_humaneval | Python function completion |
+| `mbpp` | google-research-datasets/mbpp sanitized | Python synthesis with reference asserts |
+| `livecodebench` | livecodebench/code_generation | competitive programming |
+| `ceval` | ceval/ceval-exam test, `subset` = subjects | Chinese multiple-choice QA |
+| `mmlu` | cais/mmlu test, `subset` = HF config names | academic multiple-choice QA |
+| `gpqa` | Idavidrein/gpqa main | graduate-level QA (seeded choice order) |
+| `mmstar` | Lin-Chen/MMStar val | multimodal visual QA (image input) |
+| `mtbench` | HuggingFaceH4/mt_bench_prompts | two-turn open-ended chat |
+| `simpleqa` | basicv8vc/SimpleQA | short factual QA |
+| `financeqa` | AfterQuery/FinanceQA | financial QA with optional context |
+| `jsonl` | local `.jsonl` file (`path`, single-turn or multi-turn) | custom prompt or conversation logs |
+
+Single-turn prompts and recorded message prefixes are rendered client-side with
+the target tokenizer's chat template and sent to `/generate`. `mmstar` emits
+multimodal `{"type": "image"}` content blocks for vision-language chat templates
+and passes the image path as `image_data`.
+
+Live multi-turn conversations (`mtbench`, and `jsonl` rows with multiple `user`
+turns) use `/v1/chat/completions` so the server renders the chat template and
+each reply feeds back as a structured assistant message. For reasoning models,
+set `server.reasoning_parser` / `--reasoning-parser` (or launch an external
+server with `--reasoning-parser`, e.g. `qwen3`, `qwen4`, `deepseek-r1`; Qwen4
+requires `qwen4` because `</think>` is a special token in its tokenizer) so
+`reasoning_content` stays separate from `content` across turns, and set
+`max_new_tokens` high enough to finish reasoning.
+
+### Benchmarking a local JSONL file
+
+Use `name: jsonl` with `path` to benchmark local single-turn prompts (`prompt`,
+`question`, `text`), user turn lists (`turns`), or OpenAI / ShareGPT multi-turn
+conversations (`messages` or `conversations`):
+
+```yaml
+tasks:
+  - name: jsonl
+    path: /path/to/conversations.jsonl
+    num_samples: 100
+    options:
+      history_mode: auto  # auto | recorded | live
+```
+
+With `history_mode: auto` (default), rows containing recorded `assistant` or
+`tool` turns replay the recorded message prefix before each assistant turn
+(preserving multi-turn and tool-call context); rows with only `user` turns
+(or `history_mode: live`) feed the model's live replies into subsequent turns.
+The JSONL loader ignores a top-level `image` field. To send a local image,
+use a task like `mmstar` that pairs `Sample.image` with `request_messages`.
+
+### Adding a task
+
+Subclass `BenchmarkTask`, yield `Sample` objects from `load`, and register the
+class. Built-in tasks live in `specforge/benchmarks/tasks/`; external ones are
+imported through `plugins`.
+
+When migrating a plugin that scored answers, remove the `label` argument from
+`Sample` and move `score()` to your evaluator. Pass images by keyword with
+`Sample(request_messages=prefixes, image=path)`. New reports omit `accuracy`
+and `num_scored`, and the plot command no longer accepts `--metric accuracy`.
+
+```python
+from specforge.benchmarks.tasks import TASKS, BenchmarkTask, Sample
+
+@TASKS.register
+class MyWorkloadTask(BenchmarkTask):
+    name = "myworkload"
+    description = "in-house prompt set"
+    max_new_tokens = 4096
+
+    def load(self):
+        for row in self.limit(load_my_rows()):
+            yield Sample(turns=[row["question"]])
+```
+
+```yaml
+plugins: [my_package.benchmarks]
+tasks:
+  - name: myworkload
+```
+
+## Metrics
+
+- **tok/s** is output tokens divided by the wall-clock time of the timed phase.
+  With `warmup: true` (the default) one concurrency-sized batch runs first,
+  untimed, and the prefix cache is flushed before measuring.
+- **accept_macro** is the request-level mean acceptance length: the unweighted
+  average of each request's mean acceptance length (`mean_i(tau_i)`)
+  across requests that underwent at least one verification (for multi-turn
+  tasks, each generation turn is one request).
+- **accept_micro** is the step-level mean acceptance length: total accepted
+  length divided by total verification rounds (`sum_i(L_i) / sum_i(R_i)` =
+  `sum_i(R_i * tau_i) / sum_i(R_i)`) across requests with `spec_verify_ct > 0`.
+  Both fields are blank when the server reports no speculation.
+- **failed** counts samples whose request errored or timed out. They are left
+  out of token counts and acceptance metrics, so a row with failures describes
+  only the samples that succeeded. The report is still written and the command
+  exits with status 1.
 
 ## Comparing results
 
 Measure target-only and speculative decoding with the same target revision,
-tokenizer and chat template, prompts, sampling parameters, output length,
-hardware, tensor parallelism, and concurrency. For the EAGLE3 matrix, include a
-zero-step configuration in one run. With the general SGLang runner, benchmark
-matched target-only and speculative servers separately and compute speedup from
-their throughput results.
+tokenizer and chat template, tasks, sampling parameters, output cap, hardware,
+tensor parallelism, and concurrency. A matrix run guarantees this by
+construction; for separately started servers, keep the config identical apart
+from `server.base_url`.
 
-Do not compare absolute throughput across the matrix and existing-server runners
-because their batching and request scheduling differ.
+To plot saved reports across any speculative-decoding method (or target-only
+baselines), install Matplotlib and select a task and metric:
 
-## Safety
+```bash
+python -m specforge.benchmarks.plot baseline.json speculative.json \
+  --dataset gsm8k --metric output_throughput --output plots/gsm8k.svg
+```
 
-The EAGLE3 HumanEval and MBPP scorers execute model-generated Python. Run them
-only in an isolated environment without credentials or production data. The
-general SGLang runner measures decoding and does not execute generated code.
+Use `output_throughput` for tokens per second, `latency` for total elapsed seconds,
+or `accept_length` to plot both step-level (`micro`) and request-level
+(`macro`) mean acceptance length together in one chart (`accept_length_micro`
+and `accept_length_macro` are also available individually). When a baseline row
+is present at the same concurrency, sampling settings (`temp`, non-default
+`top_p`/`top_k`, `max_tokens`) are shown on the chart, and throughput/latency
+bars automatically annotate relative speedup against a baseline with matching
+concurrency and sampling. Legacy `bench_eagle3.py` reports remain supported,
+with repeated runs averaged per configuration and missing measurements omitted.

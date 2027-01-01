@@ -34,11 +34,8 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        variance = hidden_states.float().pow(2).mean(dim=-1, keepdim=True)
-        normalized = hidden_states.float() * torch.rsqrt(variance + self.eps)
-        return normalized.to(dtype=hidden_states.dtype) * self.weight.to(
-            device=hidden_states.device,
-            dtype=hidden_states.dtype,
+        return F.rms_norm(
+            hidden_states, self.weight.shape, self.weight.to(hidden_states), self.eps
         )
 
 
@@ -176,6 +173,7 @@ class LongSparkAttention(nn.Module):
         position_ids: torch.Tensor,
         context: TargetContext,
         layer_index: int,
+        rotary_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         batch_size, block_size, _ = hidden_states.shape
         if position_ids.shape != (batch_size, block_size):
@@ -192,7 +190,9 @@ class LongSparkAttention(nn.Module):
         query = self.q_norm(query).transpose(1, 2)
         block_key = self.k_norm(block_key).transpose(1, 2)
         block_value = block_value.transpose(1, 2)
-        cos, sin = self._rotary_embeddings(position_ids, dtype=query.dtype)
+        if rotary_embeddings is None:
+            rotary_embeddings = self._rotary_embeddings(position_ids, dtype=query.dtype)
+        cos, sin = (part.to(query.dtype) for part in rotary_embeddings)
         query = query * cos + _rotate_half(query) * sin
         block_key = block_key * cos + _rotate_half(block_key) * sin
         # The draft block attends bidirectionally within itself.
@@ -248,11 +248,13 @@ class LongSparkDecoderLayer(nn.Module):
         position_ids: torch.Tensor,
         context: TargetContext,
         layer_index: int,
+        rotary_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         residual = hidden_states
         hidden_states = self.self_attn(
             self.input_layernorm(hidden_states),
             position_ids=position_ids,
+            rotary_embeddings=rotary_embeddings,
             context=context,
             layer_index=layer_index,
         )

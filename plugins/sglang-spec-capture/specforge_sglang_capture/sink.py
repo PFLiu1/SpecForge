@@ -18,16 +18,17 @@ CUDA capture publishes device tensors on RDMA by default;
 ``SGLANG_SPEC_CAPTURE_GPU_PUT=0`` selects host publication and ``1`` requires
 device publication (and RDMA).
 
-``MOONCAKE_PROTOCOL=nvlink`` (multi-node NVLink) keeps objects in an
+``MOONCAKE_PROTOCOL=nvlink`` or ``nvlink_intra`` keeps objects in an
 :class:`NvlinkArena` on the writer GPU instead of the store. Each result then
 also carries ``"arena": {"session", "control"}`` and every feature its
-``"address"``; the trainer reads objects over MNNVL and frees them by writing
+``"address"``; the trainer reads over MNNVL or CUDA IPC and frees objects by writing
 JSON key lists to the ``control`` TCP endpoint.
 """
 
 from __future__ import annotations
 
 import bisect
+import importlib
 import json
 import logging
 import os
@@ -60,49 +61,120 @@ STR_DTYPE = {v: k for k, v in DTYPE_STR.items()}
 
 ARTIFACT_AUX = "aux"
 ARTIFACT_LAST_HIDDEN = "last_hidden"
+ARTIFACT_MTP_HIDDEN = "mtp_hidden"
 
-# One captured sample: (request spec, aux rows or None, last-hidden rows or None).
-Sample = Tuple[Dict[str, Any], Optional[torch.Tensor], Optional[torch.Tensor]]
+# One captured sample: (request spec, aux rows or None, last-hidden rows or None, mtp-hidden rows or None).
+HiddenSample = Tuple[
+    Dict[str, Any],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+]
 
-NVLINK = "nvlink"
+Sample = (
+    HiddenSample
+    | Tuple[
+        Dict[str, Any],
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+    ]
+)
+
+NVLINK_PROTOCOLS = ("nvlink", "nvlink_intra")
 #: HBM the writer GPU reserves for NVLink capture objects (required for nvlink).
 ARENA_BYTES_ENV = "SGLANG_SPEC_CAPTURE_ARENA_BYTES"
 
 
 def nvlink_enabled() -> bool:
-    return os.environ.get("MOONCAKE_PROTOCOL", "tcp") == NVLINK
+    return os.environ.get("MOONCAKE_PROTOCOL") in NVLINK_PROTOCOLS
 
 
 def arena_bytes() -> int:
     capacity = os.environ.get(ARENA_BYTES_ENV)
     if not capacity:
         raise ValueError(
-            f"MOONCAKE_PROTOCOL=nvlink needs {ARENA_BYTES_ENV}, the HBM the "
+            f"NVLink capture needs {ARENA_BYTES_ENV}, the HBM the "
             "writer GPU reserves for capture objects"
         )
     return int(capacity)
 
 
-def gpu_put_enabled() -> bool:
+def _validate_nvlink_env(protocol: str) -> None:
+    if "MC_FORCE_TCP" in os.environ:
+        raise ValueError(
+            f"MOONCAKE_PROTOCOL={protocol} requires MC_FORCE_TCP to be unset"
+        )
+    intra_val = os.environ.get("MC_INTRANODE_NVLINK")
+    mnnvl_val = os.environ.get("MC_FORCE_MNNVL")
+    if protocol == "nvlink_intra":
+        if intra_val in (None, "", "0") or mnnvl_val is not None:
+            raise ValueError(
+                "MOONCAKE_PROTOCOL=nvlink_intra requires MC_INTRANODE_NVLINK=1 "
+                "and requires MC_FORCE_MNNVL to be unset"
+            )
+    elif protocol == "nvlink":
+        if intra_val is not None:
+            raise ValueError(
+                "MOONCAKE_PROTOCOL=nvlink conflicts with MC_INTRANODE_NVLINK"
+            )
+        if mnnvl_val in ("", "0"):
+            raise ValueError(
+                "MOONCAKE_PROTOCOL=nvlink rejects falsy MC_FORCE_MNNVL; "
+                "set MC_FORCE_MNNVL=1 or unset it"
+            )
+
+
+def gpu_put_enabled(device: Optional[torch.device] = None) -> bool:
+    """Whether captures publish device memory instead of staging on the host.
+
+    ``device`` is the model's actual device, per the installed model runner.
+    When omitted, CUDA is assumed present if this torch build has it — the
+    historical default for callers that never learned the server device.
+    """
     protocol = os.environ.get("MOONCAKE_PROTOCOL", "tcp")
     configured = os.environ.get("SGLANG_SPEC_CAPTURE_GPU_PUT")
-    if protocol == NVLINK:
+    device_type = getattr(device, "type", None)
+
+    def _cuda_available() -> bool:
+        if device_type is not None and device_type != "cuda":
+            return False
+        # device.type "cuda" covers ROCm too: keep the historical backend
+        # check so ROCm stays on host publication, exactly as before the
+        # model device was taken into account.
+        return torch.version.cuda is not None and torch.cuda.is_available()
+
+    if protocol in NVLINK_PROTOCOLS:
+        _validate_nvlink_env(protocol)
         # NVLink moves device memory only; captures never stage on the host.
         if configured == "0":
             raise ValueError(
-                "SGLANG_SPEC_CAPTURE_GPU_PUT=0 conflicts with MOONCAKE_PROTOCOL=nvlink"
+                f"SGLANG_SPEC_CAPTURE_GPU_PUT=0 conflicts with MOONCAKE_PROTOCOL={protocol}"
+            )
+        if device_type is not None and device_type != "cuda":
+            raise ValueError(
+                f"MOONCAKE_PROTOCOL={protocol} publishes CUDA device memory; the "
+                f"capture server's model device is {device_type!r}. Use host "
+                "publication (MOONCAKE_PROTOCOL=tcp/rdma, without "
+                "SGLANG_SPEC_CAPTURE_GPU_PUT=1) on this platform."
             )
         return True
     if configured is None:
-        return (
-            protocol == "rdma"
-            and torch.version.cuda is not None
-            and torch.cuda.is_available()
-        )
+        return protocol == "rdma" and _cuda_available()
     enabled = configured == "1"
     if enabled and protocol != "rdma":
         raise ValueError(
             "SGLANG_SPEC_CAPTURE_GPU_PUT=1 requires MOONCAKE_PROTOCOL=rdma"
+        )
+    if enabled and device_type is not None and device_type != "cuda":
+        # Only a known non-CUDA runner is rejected; an explicit GPU_PUT=1 on
+        # any CUDA-type device (ROCm included) keeps its historical behavior.
+        raise ValueError(
+            "SGLANG_SPEC_CAPTURE_GPU_PUT=1 publishes CUDA device memory over "
+            f"RDMA; the capture server's model device is {device_type!r}. "
+            "Unset SGLANG_SPEC_CAPTURE_GPU_PUT to stage captures on the host."
         )
     return enabled
 
@@ -124,11 +196,9 @@ class _CudaBytes:
 
 
 class NvlinkArena:
-    """Capture objects kept in fabric memory on the writer GPU, read over MNNVL.
+    """Capture objects in writer GPU memory, read over fabric or CUDA IPC.
 
-    Mooncake's NVLink transport can only export memory allocated with a fabric
-    handle, and the Mooncake store cannot place objects there. The arena is one
-    ``SGLANG_SPEC_CAPTURE_ARENA_BYTES``-byte allocation from the
+    The arena is one ``SGLANG_SPEC_CAPTURE_ARENA_BYTES``-byte allocation from
     TransferEngine. Objects keep the store's keys and, like hard-pinned store
     objects, live until a client frees them by writing a JSON list of keys, one
     per line, to the ``control`` TCP endpoint. Only the writer thread touches
@@ -144,11 +214,22 @@ class NvlinkArena:
         self, device: torch.device, *, listener: Optional[socket.socket] = None
     ) -> None:
         self.capacity = arena_bytes()
-        from mooncake.engine import TransferEngine
+        mooncake_engine = importlib.import_module("mooncake.engine")
 
+        protocol = os.environ.get("MOONCAKE_PROTOCOL", "nvlink")
+        _validate_nvlink_env(protocol)
+        supported, build_flag = (
+            (mooncake_engine.SUPPORT_INTRA_NVLINK, "USE_INTRA_NVLINK")
+            if protocol == "nvlink_intra"
+            else (mooncake_engine.SUPPORT_MNNVL, "USE_MNNVL")
+        )
+        if not supported:
+            raise RuntimeError(
+                f"MOONCAKE_PROTOCOL={protocol} needs a Mooncake build with {build_flag}"
+            )
         host = os.environ.get("MOONCAKE_LOCAL_HOSTNAME", "localhost")
-        self._engine = TransferEngine()
-        rc = self._engine.initialize(host, "P2PHANDSHAKE", NVLINK, "")
+        self._engine = mooncake_engine.TransferEngine()
+        rc = self._engine.initialize(host, "P2PHANDSHAKE", protocol, "")
         if int(rc) != 0:
             raise RuntimeError(f"spec-capture NVLink transfer engine failed ({rc})")
         with torch.cuda.device(device):
@@ -239,8 +320,20 @@ class NvlinkArena:
                 continue
             *lines, self._peers[sock] = (self._peers[sock] + chunk).split(b"\n")
             for line in lines:
-                if line:
-                    freed += self.free(json.loads(line))
+                if not line:
+                    continue
+                try:
+                    keys = json.loads(line)
+                    if not isinstance(keys, list) or not all(
+                        isinstance(key, str) for key in keys
+                    ):
+                        raise ValueError("expected a list of object keys")
+                except (ValueError, UnicodeDecodeError) as exc:
+                    logger.warning(
+                        "Ignoring invalid spec-capture free message: %s", exc
+                    )
+                    continue
+                freed += self.free(keys)
         return freed
 
     def health(self) -> Dict[str, int]:
@@ -285,11 +378,37 @@ class NvlinkArena:
         self._spans.insert(index, (offset, size))
 
 
+def _bind_worker_context(device: Optional[torch.device]) -> None:
+    """Bind the writer thread's device context before Mooncake setup.
+
+    Ascend's transport calls ``aclrtGetDevice`` during ``setup()`` and
+    fails with ``ACL_ERROR_RT_CONTEXT_NULL`` when the calling thread has
+    no device context. Other device types keep their existing behavior.
+    """
+    if device is None or device.type != "npu":
+        return
+    target = device if device.index is not None else torch.device(device.type, 0)
+    torch.npu.set_device(target)
+
+
 class SpecCaptureSink:
     """Writes captured per-request tensors into Mooncake in SpecForge layout."""
 
-    def __init__(self, aux_layer_ids: Optional[Sequence[int]] = None) -> None:
+    def __init__(
+        self,
+        aux_layer_ids: Optional[Sequence[int]] = None,
+        *,
+        aux_hidden_source: Optional[str] = None,
+        device: Optional[torch.device] = None,
+        gpu_put: Optional[bool] = None,
+    ) -> None:
         self.aux_layer_ids = list(aux_layer_ids) if aux_layer_ids else None
+        self.aux_hidden_source = aux_hidden_source
+        # The model runner's actual device (logical index; visible-device
+        # remapping already applied). None means callers never learned it and
+        # every platform decision falls back to environment hints.
+        self.device = device
+        self.gpu_put = gpu_put
         self._store = None
         self._put_config = None
         self._nvlink: Optional[NvlinkArena] = None
@@ -297,9 +416,20 @@ class SpecCaptureSink:
         self._lock = threading.Lock()
         # One writer is enough: Mooncake stripes a batched transfer itself.
         # The thread only decouples that transfer from the scheduler.
+        self._worker_device_bound = False
         self._executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="spec-capture-batch-put"
         )
+
+    def _needs_cpu_mount(self) -> bool:
+        """Ascend Mooncake rejects wildcard registration; mount CPU instead.
+
+        The installed model runner's device is authoritative; the visibility
+        variable is only a fallback for callers that never learned it.
+        """
+        if self.device is not None:
+            return self.device.type == "npu"
+        return bool(os.environ.get("ASCEND_RT_VISIBLE_DEVICES"))
 
     # -- connection ---------------------------------------------------------
     def _connect(self):
@@ -320,7 +450,7 @@ class SpecCaptureSink:
             protocol = os.environ.get("MOONCAKE_PROTOCOL", "tcp")
             # Ascend Mooncake rejects the wildcard location ("location:* is not
             # supported"); skip it in setup() and mount with location="cpu".
-            ascend_host = bool(os.environ.get("ASCEND_RT_VISIBLE_DEVICES"))
+            ascend_host = self._needs_cpu_mount()
             segment_to_mount = global_segment_size if ascend_host else 0
             if ascend_host:
                 global_segment_size = 0
@@ -406,6 +536,64 @@ class SpecCaptureSink:
                 pass
 
     # -- batch entry points ---------------------------------------------------
+    def discard_sample(self, spec: Dict[str, Any]) -> Future:
+        """Reclaim a cancelled request after its already-submitted publication.
+
+        Use the same single writer as submit_samples: deleting on the scheduler
+        thread could run before the objects exist, and would race the NVLink
+        arena. Only this request's generation and feature keys are removed.
+        """
+        names = list((spec.get("features") or {}).values())
+        names.extend(item["name"] for item in spec.get("passthrough") or [])
+        keys = list(
+            dict.fromkeys(
+                object_key(
+                    str(spec["store_id"]),
+                    str(spec["sample_id"]),
+                    int(spec.get("gen", 1)),
+                    str(name),
+                )
+                for name in names
+            )
+        )
+        future = self._executor.submit(self._discard_keys, keys)
+
+        def report_failure(done):
+            try:
+                done.result()
+            except Exception:
+                logger.exception("Failed to reclaim cancelled capture keys %s", keys)
+
+        future.add_done_callback(report_failure)
+        return future
+
+    def _discard_keys(self, keys: List[str]) -> None:
+        if self._nvlink is not None:
+            self._nvlink.free(keys)
+            return
+        if not keys or self._store is None:
+            return
+        pending = keys
+        for attempt in range(3):
+            failed = []
+            for key in pending:
+                try:
+                    try:
+                        rc = self._store.remove(key, force=True)
+                    except TypeError:
+                        rc = self._store.remove(key)
+                    # Missing objects are fine after the writer has finished.
+                    if rc is not None and int(rc) not in (0, -704):
+                        failed.append(key)
+                except Exception:
+                    failed.append(key)
+            if not failed:
+                return
+            pending = failed
+            if attempt < 2:
+                time.sleep(0.1)
+        raise RuntimeError(f"could not reclaim cancelled capture objects: {pending}")
+
     def submit_samples(
         self,
         samples: List[Sample],
@@ -419,6 +607,9 @@ class SpecCaptureSink:
         return self._executor.submit(self._put_ready_samples, samples, ready_event)
 
     def _put_ready_samples(self, samples, ready_event):
+        if not self._worker_device_bound:
+            _bind_worker_context(self.device)
+            self._worker_device_bound = True
         if ready_event is not None:
             ready_event.synchronize()
         return self.put_samples(samples)
@@ -434,7 +625,7 @@ class SpecCaptureSink:
 
         store = None if nvlink_enabled() else self._connect()
         timing_enabled = os.environ.get("SGLANG_SPEC_CAPTURE_TIMING", "0") == "1"
-        gpu_put = gpu_put_enabled()
+        gpu_put = gpu_put_enabled(self.device) if self.gpu_put is None else self.gpu_put
         started = time.perf_counter()
         keys: List[str] = []
         tensors: List[torch.Tensor] = []
@@ -462,7 +653,8 @@ class SpecCaptureSink:
             }
             feature_meta.append(result_feats[name])
 
-        for spec, aux, last_hidden in samples:
+        for spec, aux, last_hidden, mtp_hidden, *kv in samples:
+            target_keys, target_values = kv or (None, None)
             store_id = str(spec["store_id"])
             sample_id = str(spec["sample_id"])
             gen = int(spec.get("gen", 1))
@@ -474,6 +666,9 @@ class SpecCaptureSink:
             for artifact, tensor in (
                 (ARTIFACT_AUX, aux),
                 (ARTIFACT_LAST_HIDDEN, last_hidden),
+                ("target_keys", target_keys),
+                ("target_values", target_values),
+                (ARTIFACT_MTP_HIDDEN, mtp_hidden),
             ):
                 name = features.get(artifact)
                 if name is None:
@@ -508,15 +703,16 @@ class SpecCaptureSink:
                     tensor=tensor,
                     **common,
                 )
-            results.append(
-                {
-                    "sample_id": sample_id,
-                    "store_id": store_id,
-                    "gen": gen,
-                    "aux_layer_ids": self.aux_layer_ids,
-                    "features": result_feats,
-                }
-            )
+            entry = {
+                "sample_id": sample_id,
+                "store_id": store_id,
+                "gen": gen,
+                "aux_layer_ids": self.aux_layer_ids,
+                "features": result_feats,
+            }
+            if self.aux_hidden_source is not None:
+                entry["aux_hidden_source"] = self.aux_hidden_source
+            results.append(entry)
 
         for device in {t.device for t in tensors if t.is_cuda}:
             # Complete the contiguous copies this thread made.

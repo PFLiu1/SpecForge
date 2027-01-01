@@ -9,6 +9,5 @@ FEATURES = (
     "target_values",
 )
 
-# Draft block length. The dataset filter runs before the draft config is
-# loaded, so it uses this value; the model provider checks the config matches.
+# The canonical LongSpark spec enforces this block size for the dataset filter.
 BLOCK_SIZE = 7

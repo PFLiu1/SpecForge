@@ -17,7 +17,7 @@ from transformers import initialization as init
 from transformers.conversion_mapping import register_checkpoint_conversion_mapping
 from transformers.core_model_loading import WeightRenaming
 
-from .dspark import VanillaMarkovHead
+from .heads.markov import VanillaMarkovHead
 from .longspark_context import GlobalMemory, TargetContext
 from .longspark_layers import (
     DraftBlockInput,
@@ -25,7 +25,6 @@ from .longspark_layers import (
     LongSparkDecoderLayer,
     RMSNorm,
 )
-from .registry import register_draft
 
 # Parameter-name prefixes used by checkpoints of the reference implementation.
 _LEGACY_KEY_PREFIXES = (
@@ -135,7 +134,6 @@ class LongSparkConfig(PretrainedConfig):
             raise ValueError("markov_rank must be positive")
 
 
-@register_draft
 class LongSparkDraftModel(PreTrainedModel):
     config_class = LongSparkConfig
     _no_split_modules = ["LongSparkDecoderLayer"]
@@ -245,12 +243,17 @@ class LongSparkDraftModel(PreTrainedModel):
             anchor_positions[:, None]
             + torch.arange(self.block_size, device=keys.device)[None, :]
         )
+        # All draft layers use the same positions, head dimension and RoPE base.
+        rotary_embeddings = self.layers[0].self_attn._rotary_embeddings(
+            positions, dtype=torch.float32
+        )
         for index, layer in enumerate(self.layers):
 
             def apply_layer(hidden, decoder=layer, layer_index=index):
                 return decoder(
                     hidden,
                     position_ids=positions,
+                    rotary_embeddings=rotary_embeddings,
                     context=context,
                     layer_index=layer_index,
                 )

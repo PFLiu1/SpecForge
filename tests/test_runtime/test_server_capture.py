@@ -1,11 +1,11 @@
 # coding=utf-8
 """Unit tests for the server-side spec-capture transport (no GPU, no server).
 
-A stub ``post_fn`` stands in for the patched SGLang server: it writes raw
+A stub ``post_fn`` stands in for the SGLang plugin: it writes raw
 tensor bytes into the shared fake Mooncake backend at the sink's key layout
 (``{store_id}/{sample_id}/g{gen}/{name}``) and returns the
 ``meta_info["spec_capture"]`` result rows — i.e. it emulates
-``patches/sglang/v0.5.18/spec-capture.patch``'s ``SpecCaptureSink`` byte-for-
+the plugin's ``SpecCaptureSink`` byte-for-
 byte. The tests then drive the REAL client stack over it:
 ``SGLangServerCaptureAdapter.produce_refs`` -> contract verification from
 FeatureSpecs -> ``MooncakeFeatureStore.adopt`` -> ``RolloutWorker`` commit ->
@@ -22,15 +22,16 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from typing import Any, Dict, List
+from unittest import mock
 
 import torch
 
-from specforge.algorithms.builtin import builtin_algorithm_registry
 from specforge.algorithms.common.providers import resolve_server_capture_layout
 from specforge.inference.adapters.server_capture import (
     ServerCaptureFailure,
     ServerCaptureSchema,
     SGLangServerCaptureAdapter,
+    detect_server_capture,
 )
 from specforge.inference.capture import (
     CaptureConfig,
@@ -39,6 +40,7 @@ from specforge.inference.capture import (
 )
 from specforge.runtime.contracts import FeatureSpec, PromptTask, SampleRef
 from specforge.runtime.data_plane.mooncake_store import MooncakeFeatureStore
+from tests.test_algorithms.fixtures import builtin_algorithm_registry
 
 HIDDEN = 8
 AUX_LAYERS = (2, 5, 8)
@@ -86,7 +88,7 @@ def _dtype_str(t: torch.Tensor) -> str:
 
 
 class _StubCaptureServer:
-    """Emulates the patched server: sink writes + meta_info result rows."""
+    """Emulates the plugin server: sink writes + meta_info result rows."""
 
     def __init__(
         self,
@@ -109,10 +111,15 @@ class _StubCaptureServer:
         self.backend.put_from(key, t.data_ptr(), t.element_size() * t.numel())
 
     def _specs(self, json_body: Dict[str, Any]) -> List[Dict[str, Any]]:
-        return json_body["spec_capture"]
+        assert "spec_capture" not in json_body
+        params = json_body["sampling_params"]
+        assert isinstance(params, list) and len(params) == len(json_body["input_ids"])
+        for item in params:
+            assert item["max_new_tokens"] == 0 and item["temperature"] == 0.0
+        return _request_specs(json_body)
 
     def _result(self, result: Dict[str, Any]) -> Any:
-        return result
+        return [result]
 
     def __call__(self, url: str, json_body: Dict[str, Any], timeout: float):
         assert url.endswith("/generate")
@@ -177,20 +184,10 @@ class _StubCaptureServer:
         return rows
 
 
-class _PluginStubCaptureServer(_StubCaptureServer):
-    """Emulates the plugin: specs in custom_params, results as customized info."""
-
-    def _specs(self, json_body: Dict[str, Any]) -> List[Dict[str, Any]]:
-        assert "spec_capture" not in json_body
-        params = json_body["sampling_params"]
-        assert isinstance(params, list) and len(params) == len(json_body["input_ids"])
-        for item in params:
-            assert item["max_new_tokens"] == 0 and item["temperature"] == 0.0
-        return [json.loads(item["custom_params"]["spec_capture"]) for item in params]
-
-    def _result(self, result: Dict[str, Any]) -> Any:
-        # The tokenizer manager accumulates customized info into a list.
-        return [result]
+def _request_specs(body):
+    return [
+        json.loads(p["custom_params"]["spec_capture"]) for p in body["sampling_params"]
+    ]
 
 
 class _FakeController:
@@ -232,10 +229,9 @@ def _eagle3_contract() -> CaptureConfig:
     return CaptureConfig.from_strategy(
         required_features={
             "input_ids",
-            "attention_mask",
             "loss_mask",
-            "hidden_state",
-            "target",
+            "hidden_states",
+            "target_last_hidden_states",
         },
         aux_hidden_state_layer_ids=AUX_LAYERS,
         target_repr="hidden_state",
@@ -267,9 +263,11 @@ def _dspark_contract() -> CaptureConfig:
 
 
 def _capture_schema(algorithm: str, *, teacher_metrics: bool = True):
-    registration = builtin_algorithm_registry().resolve(algorithm)
+    registration = builtin_algorithm_registry(teacher_metrics=teacher_metrics).resolve(
+        algorithm
+    )
     config = SimpleNamespace(
-        training=SimpleNamespace(dflash_teacher_metrics=teacher_metrics)
+        training=SimpleNamespace(objective_options={"teacher_metrics": teacher_metrics})
     )
     layout = resolve_server_capture_layout(registration, config, modality="text")
     return ServerCaptureSchema(
@@ -302,16 +300,25 @@ def _mk(
     backend=None,
     request_input_adapter=None,
     teacher_metrics=True,
-    server_capture="patch",
+    server_capture="plugin",
+    server_info_fn=None,
+    prefix_cache=False,
+    prefix_auto_plan=None,
+    prefix_cache_verified=False,
 ):
     backend = backend or _FakeMooncakeStore()
     if server is None:
-        stub = (
-            _PluginStubCaptureServer
-            if server_capture == "plugin"
-            else _StubCaptureServer
-        )
-        server = stub(backend)
+        server = _StubCaptureServer(backend)
+    if server_info_fn is None and prefix_cache is not False:
+        server_info_fn = lambda _url, _timeout: {
+            "internal_states": [
+                {
+                    "spec_capture_backend": "plugin",
+                    "spec_capture_prefix_page_size": 4,
+                    "spec_capture_prefix_capacity_tokens": 1024,
+                }
+            ]
+        }
     store = MooncakeFeatureStore(store=backend, store_id="run0")
     adapter = SGLangServerCaptureAdapter(
         "http://server:30000",
@@ -322,11 +329,150 @@ def _mk(
         request_input_adapter=request_input_adapter,
         post_fn=server,
         server_capture=server_capture,
+        server_info_fn=server_info_fn,
+        prefix_cache=prefix_cache,
+        prefix_auto_plan=prefix_auto_plan,
+        prefix_cache_verified=prefix_cache_verified,
     )
     return backend, server, store, adapter
 
 
 class TestServerCaptureAdapter(unittest.TestCase):
+    def test_prefix_miss_retries_only_missing_request(self):
+        backend = _FakeMooncakeStore()
+        server = _StubCaptureServer(backend)
+        calls = []
+
+        def post(url, json_body, timeout):
+            body = json_body
+            specs = _request_specs(body)
+            calls.append((body["extra_key"], specs))
+            if len(calls) == 1:
+                first = {key: [values[0]] for key, values in body.items()}
+                return server(url, first, timeout) + [
+                    {
+                        "meta_info": {
+                            "spec_capture": [
+                                {
+                                    "sample_id": specs[1]["sample_id"],
+                                    "error": "capture prefix hidden states are unavailable",
+                                    "error_code": "prefix_cache_miss",
+                                }
+                            ]
+                        }
+                    }
+                ]
+            return server(url, body, timeout)
+
+        _, _, _, adapter = _mk(
+            algorithm="dflash", server=post, backend=backend, prefix_cache=True
+        )
+        refs = adapter.produce_refs(
+            [_task(0, 5), _task(1, 6)], capture=_dflash_contract()
+        )
+        self.assertTrue(all(isinstance(ref, SampleRef) for ref in refs))
+        self.assertEqual(len(calls), 2)
+        (initial_keys, initial_specs), (retry_keys, retry_specs) = calls
+        self.assertEqual(initial_keys[0], initial_keys[1])
+        self.assertNotEqual(initial_keys[1], retry_keys[0])
+        self.assertEqual(retry_specs, [dict(initial_specs[1], reuse_prefix=False)])
+
+    def test_prefix_cache_true_fails_fast_when_layout_or_server_is_incompatible(self):
+        custom_adapter = SimpleNamespace(
+            build_request_inputs=lambda tasks: {
+                "input_ids": [t.payload["input_ids"] for t in tasks]
+            }
+        )
+        with self.assertRaisesRegex(ValueError, "request_input_adapter"):
+            _mk(
+                algorithm="dflash",
+                request_input_adapter=custom_adapter,
+                prefix_cache=True,
+            )
+        store = MooncakeFeatureStore(store=_FakeMooncakeStore(), store_id="run0")
+        mtp_schema = ServerCaptureSchema(
+            aux_feature="hidden_states",
+            last_hidden_feature="target_last_hidden_states",
+            passthrough=(
+                ("input_ids", "input_ids", ()),
+                ("loss_mask", "loss_mask", ()),
+            ),
+            mtp_hidden_feature="mtp_hidden_states",
+        )
+        with self.assertRaisesRegex(ValueError, "mtp_hidden"):
+            SGLangServerCaptureAdapter(
+                "http://server:30000",
+                store,
+                run_id="run0",
+                algorithm="dflash",
+                schema=mtp_schema,
+                prefix_cache=True,
+            )
+        _, _, _, unconfigured = _mk(
+            algorithm="dflash",
+            prefix_cache=True,
+            server_info_fn=lambda _url, _timeout: {
+                "internal_states": [{"spec_capture_backend": "plugin"}]
+            },
+        )
+        with self.assertRaisesRegex(RuntimeError, "does not advertise prefix-cache"):
+            unconfigured.produce_refs([_task(0, 5)], capture=_dflash_contract())
+
+    def test_prefix_cache_auto_resolves_lazily_on_first_request_and_retries(self):
+        from specforge.inference.prefix_cache import PrefixCacheAutoPlan
+
+        backend = _FakeMooncakeStore()
+        server = _StubCaptureServer(backend)
+        posted = []
+
+        def recording_post(url, json_body, timeout):
+            posted.append(json_body)
+            return server(url, json_body, timeout)
+
+        info_calls = 0
+
+        def flaky_server_info(_url, _timeout):
+            nonlocal info_calls
+            info_calls += 1
+            if info_calls == 1:
+                raise OSError("server still booting")
+            return {
+                "internal_states": [
+                    {
+                        "spec_capture_backend": "plugin",
+                        "spec_capture_prefix_page_size": 4,
+                        "spec_capture_prefix_capacity_tokens": 1024,
+                    }
+                ]
+            }
+
+        plan = PrefixCacheAutoPlan(
+            sampled_token_ids=tuple((1, 2, 3, 4, 10 + i) for i in range(16)),
+            endpoint=0,
+            num_endpoints=1,
+            lease=2,
+        )
+        _, _, _, adapter = _mk(
+            algorithm="dflash",
+            server=recording_post,
+            backend=backend,
+            server_capture="auto",
+            server_info_fn=flaky_server_info,
+            prefix_cache="auto",
+            prefix_auto_plan=plan,
+        )
+        self.assertEqual(info_calls, 0)
+        with self.assertRaisesRegex(RuntimeError, "server still booting"):
+            adapter.produce_refs([_task(0, 5)], capture=_dflash_contract())
+        self.assertEqual(info_calls, 1)
+
+        refs1 = adapter.produce_refs([_task(0, 5)], capture=_dflash_contract())
+        refs2 = adapter.produce_refs([_task(1, 6)], capture=_dflash_contract())
+        self.assertTrue(all(isinstance(ref, SampleRef) for ref in refs1 + refs2))
+        self.assertEqual(info_calls, 2)
+        self.assertEqual(posted[0]["extra_key"], posted[1]["extra_key"])
+        self.assertTrue(_request_specs(posted[0])[0]["reuse_prefix"])
+
     def test_generic_adapter_inputs_merge_with_runtime_owned_request_fields(self):
         backend = _FakeMooncakeStore()
         server = _StubCaptureServer(backend)
@@ -363,9 +509,12 @@ class TestServerCaptureAdapter(unittest.TestCase):
         )
         self.assertEqual(
             {"temperature": 0.0, "max_new_tokens": 0},
-            request["sampling_params"],
+            {
+                k: request["sampling_params"][0][k]
+                for k in ("temperature", "max_new_tokens")
+            },
         )
-        self.assertEqual(2, len(request["spec_capture"]))
+        self.assertEqual(2, len(_request_specs(request)))
         self.assertEqual(2, len(request["extra_key"]))
         self.assertEqual(2, len(set(request["extra_key"])))
         self.assertTrue(all(len(value) == 32 for value in request["extra_key"]))
@@ -444,13 +593,18 @@ class TestServerCaptureAdapter(unittest.TestCase):
             )
             length = len(task.payload["input_ids"])
             self.assertEqual(
-                ref.feature_specs["hidden_state"].shape,
+                ref.feature_specs["hidden_states"].shape,
                 (1, length, len(AUX_LAYERS) * HIDDEN),
             )
-            self.assertEqual(ref.feature_specs["target"].shape, (1, length, HIDDEN))
-            self.assertEqual(ref.feature_specs["target"].target_repr, "hidden_state")
-            # offline convention for the hidden_state train path: (B, L);
-            # TargetHead.preprocess adds the trailing mask dim
+            self.assertEqual(
+                ref.feature_specs["target_last_hidden_states"].shape,
+                (1, length, HIDDEN),
+            )
+            self.assertEqual(
+                ref.feature_specs["target_last_hidden_states"].target_repr,
+                "hidden_state",
+            )
+            # canonical objective input convention: [batch, sequence]
             self.assertEqual(ref.feature_specs["loss_mask"].shape, (1, length))
             # zero-copy consume: bytes come back bit-exact from the fake store
             out, handle = store.get(ref)
@@ -508,7 +662,7 @@ class TestServerCaptureAdapter(unittest.TestCase):
         # stages or puts the final hidden state.
         self.assertEqual(
             [{"aux": "hidden_states"}] * 2,
-            [payload["features"] for payload in posted[0]["spec_capture"]],
+            [payload["features"] for payload in _request_specs(posted[0])],
         )
         self.assertFalse(any("target_last_hidden_states" in key for key in backend._d))
         teacher_refs = _mk(algorithm="dflash")[3].produce_refs(
@@ -538,7 +692,9 @@ class TestServerCaptureAdapter(unittest.TestCase):
             fetched.append({key: value.clone() for key, value in out.items()})
             store.release(handle)
         batch = collate(fetched)
-        self.assertEqual(["hidden_states", "input_ids", "loss_mask"], sorted(batch))
+        self.assertEqual(
+            ["attention_mask", "hidden_states", "input_ids", "loss_mask"], sorted(batch)
+        )
         self.assertEqual((2, 7, len(AUX_LAYERS) * HIDDEN), batch["hidden_states"].shape)
 
     def test_dspark_schema_includes_target_last_hidden(self):
@@ -629,15 +785,13 @@ class TestServerCaptureAdapter(unittest.TestCase):
 
         backend = _FakeMooncakeStore()
         server = _StubCaptureServer(backend, error_sample_ids={"run0:t1"})
-        _, _, store, adapter = _mk(server=server, backend=backend)
+        _, _, _, adapter = _mk(server=server, backend=backend)
         controller = _FakeController()
         controller.leased = [_task(0, 4), _task(1, 4), _task(2, 7)]
         worker = RolloutWorker(
             controller,
-            store,
             adapter,
             _eagle3_contract(),
-            run_id="run0",
             worker_id="w0",
         )
         worker.start()
@@ -671,7 +825,7 @@ class TestServerCaptureAdapter(unittest.TestCase):
         cache_keys = []
 
         def lose_first_response(url, json_body, timeout):
-            requests.append(json_body["spec_capture"][0])
+            requests.append(_request_specs(json_body)[0])
             cache_keys.append(json_body["extra_key"][0])
             response = original_post(url, json_body, timeout)
             if len(requests) == 1:
@@ -727,7 +881,7 @@ class TestServerCaptureAdapter(unittest.TestCase):
 
         def corrupt_second_identity(url, json_body, timeout):
             rows = server(url, json_body, timeout)
-            rows[1]["meta_info"]["spec_capture"]["store_id"] = "wrong-store"
+            rows[1]["meta_info"]["spec_capture"][0]["store_id"] = "wrong-store"
             return rows
 
         _, _, store, adapter = _mk(
@@ -780,31 +934,36 @@ class TestServerCaptureAdapter(unittest.TestCase):
 
     def test_verify_specs_matches_tensor_verification_semantics(self):
         contract = _eagle3_contract()
+        names = dict(
+            aux_feature_name="hidden_states",
+            target_feature_name="target_last_hidden_states",
+        )
         specs = {
             n: FeatureSpec(name=n, shape=s, dtype="bfloat16")
             for n, s in {
                 "input_ids": (1, 4),
                 "attention_mask": (1, 4),
                 "loss_mask": (1, 4, 1),
-                "hidden_state": (1, 4, len(AUX_LAYERS) * HIDDEN),
-                "target": (1, 4, HIDDEN),
+                "hidden_states": (1, 4, len(AUX_LAYERS) * HIDDEN),
+                "target_last_hidden_states": (1, 4, HIDDEN),
             }.items()
         }
         verify_capture_specs(
-            specs, contract, sample_id="s0", recorded_aux_layer_ids=AUX_LAYERS
+            specs, contract, sample_id="s0", recorded_aux_layer_ids=AUX_LAYERS, **names
         )
         bad = dict(specs)
-        bad["hidden_state"] = FeatureSpec(
-            name="hidden_state", shape=(1, 4, HIDDEN), dtype="bfloat16"
+        bad["hidden_states"] = FeatureSpec(
+            name="hidden_states", shape=(1, 4, HIDDEN), dtype="bfloat16"
         )
         with self.assertRaises(CaptureMismatchError):
-            verify_capture_specs(bad, contract, sample_id="s0")
+            verify_capture_specs(bad, contract, sample_id="s0", **names)
         with self.assertRaises(CaptureMismatchError):
             verify_capture_specs(
                 specs,
                 contract,
                 sample_id="s0",
                 recorded_aux_layer_ids=(1, 2, 3),
+                **names,
             )
 
     def test_transport_requires_an_injected_capture_schema(self):
@@ -827,7 +986,7 @@ class _KeepAliveCaptureHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        sample_ids = [spec["sample_id"] for spec in body["spec_capture"]]
+        sample_ids = [spec["sample_id"] for spec in _request_specs(body)]
         with self.server.lock:
             self.server.requests.append((self.client_address[1], sample_ids))
         if self.server.status != 200:
@@ -851,7 +1010,7 @@ class TestServerCapturePluginTransport(unittest.TestCase):
     def test_spec_rides_custom_params_as_one_json_string_per_request(self):
         posted = []
         backend = _FakeMooncakeStore()
-        server = _PluginStubCaptureServer(backend)
+        server = _StubCaptureServer(backend)
 
         def post(url, json_body, timeout):
             posted.append(json_body)
@@ -879,7 +1038,7 @@ class TestServerCapturePluginTransport(unittest.TestCase):
             self.assertIsInstance(ref, SampleRef)
             length = len(task.payload["input_ids"])
             self.assertEqual(
-                ref.feature_specs["hidden_state"].shape,
+                ref.feature_specs["hidden_states"].shape,
                 (1, length, len(AUX_LAYERS) * HIDDEN),
             )
             out, handle = store.get(ref)
@@ -896,7 +1055,7 @@ class TestServerCapturePluginTransport(unittest.TestCase):
 
     def test_per_task_server_error_becomes_failure_marker(self):
         backend = _FakeMooncakeStore()
-        server = _PluginStubCaptureServer(backend, error_sample_ids={"run0:t1"})
+        server = _StubCaptureServer(backend, error_sample_ids={"run0:t1"})
         _, _, _, adapter = _mk(server=server, backend=backend, server_capture="plugin")
         ok, failed = adapter.produce_refs(
             [_task(0, 4), _task(1, 4)], capture=_eagle3_contract()
@@ -917,6 +1076,121 @@ class TestServerCapturePluginTransport(unittest.TestCase):
     def test_unknown_backend_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "server_capture must be one of"):
             _mk(server_capture="sidecar")
+        with self.assertRaisesRegex(ValueError, "server_capture must be one of"):
+            _mk(server_capture="patch")
+
+
+PLUGIN_SERVER_INFO = {
+    "enable_return_aux_hidden_states": True,
+    "internal_states": [{"spec_capture_backend": "plugin"}],
+}
+PATCH_SERVER_INFO = {"enable_spec_capture": True, "internal_states": [{}]}
+
+
+class TestServerCaptureAutoDetection(unittest.TestCase):
+    """``server_capture="auto"`` reads the backend from ``/server_info``."""
+
+    def _auto(self, *infos, stub=_StubCaptureServer):
+        backend = _FakeMooncakeStore()
+        server = stub(backend)
+        posted, fetched = [], []
+        replies = list(infos)
+
+        def post(url, json_body, timeout):
+            posted.append(json_body)
+            return server(url, json_body, timeout)
+
+        def server_info(url, timeout):
+            fetched.append(url)
+            reply = replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        _, _, store, adapter = _mk(
+            server=post,
+            backend=backend,
+            server_capture="auto",
+            server_info_fn=server_info,
+        )
+        return adapter, store, posted, fetched
+
+    def test_detects_each_backend_once(self):
+        for info, stub, expected in (
+            (PLUGIN_SERVER_INFO, _StubCaptureServer, "plugin"),
+        ):
+            with self.subTest(expected):
+                adapter, _, posted, fetched = self._auto(info, stub=stub)
+                self.assertEqual(adapter.server_capture, "auto")
+                for index in range(2):
+                    (ref,) = adapter.produce_refs(
+                        [_task(index, 4)], capture=_eagle3_contract()
+                    )
+                    self.assertIsInstance(ref, SampleRef)
+                self.assertEqual(adapter.server_capture, expected)
+                self.assertEqual(fetched, ["http://server:30000/server_info"])
+                for body in posted:
+                    self.assertNotIn("spec_capture", body)
+                    self.assertIn("custom_params", body["sampling_params"][0])
+
+    def test_server_without_capture_fails_before_any_write(self):
+        for info in (
+            # Stock SGLang, or the plugin installed without SPECFORGE_SPEC_CAPTURE=1.
+            {"enable_return_aux_hidden_states": True, "internal_states": [{}]},
+            PATCH_SERVER_INFO,
+        ):
+            with self.subTest(info=info):
+                adapter, store, posted, _ = self._auto(info)
+                with (
+                    mock.patch.object(store, "track_external_attempt") as track,
+                    self.assertRaisesRegex(
+                        RuntimeError,
+                        "advertises no spec capture.*"
+                        "SPECFORGE_SPEC_CAPTURE=1.*DISAGG_SERVER_CAPTURE",
+                    ),
+                ):
+                    adapter.produce_refs([_task(0, 4)], capture=_eagle3_contract())
+                track.assert_not_called()
+                self.assertEqual(posted, [])
+                self.assertEqual(adapter.server_capture, "auto")
+
+    def test_unreadable_server_info_is_detected_again_on_the_next_request(self):
+        adapter, _, posted, fetched = self._auto(
+            ConnectionError("connection refused"), PLUGIN_SERVER_INFO
+        )
+        with self.assertRaisesRegex(
+            RuntimeError, "cannot read http://server:30000/server_info.*refused"
+        ):
+            adapter.produce_refs([_task(0, 4)], capture=_eagle3_contract())
+        self.assertEqual(posted, [])
+        (ref,) = adapter.produce_refs([_task(0, 4)], capture=_eagle3_contract())
+        self.assertIsInstance(ref, SampleRef)
+        self.assertEqual(adapter.server_capture, "plugin")
+        self.assertEqual(len(fetched), 2)
+
+    def test_default_server_info_fetch(self):
+        response = mock.Mock()
+        response.json.return_value = PLUGIN_SERVER_INFO
+        backend = _FakeMooncakeStore()
+        _, _, _, adapter = _mk(
+            server=_StubCaptureServer(backend),
+            backend=backend,
+            server_capture="auto",
+        )
+        with mock.patch("requests.get", return_value=response) as get:
+            (ref,) = adapter.produce_refs([_task(0, 4)], capture=_eagle3_contract())
+        self.assertIsInstance(ref, SampleRef)
+        get.assert_called_once_with("http://server:30000/server_info", timeout=30.0)
+        response.raise_for_status.assert_called_once_with()
+
+    def test_detect_server_capture_rejects_legacy_marker(self):
+        self.assertEqual(
+            detect_server_capture(PLUGIN_SERVER_INFO, server_url="u"), "plugin"
+        )
+        with self.assertRaisesRegex(RuntimeError, "^u advertises no spec capture"):
+            detect_server_capture(PATCH_SERVER_INFO, server_url="u")
+        with self.assertRaisesRegex(RuntimeError, "^u advertises no spec capture"):
+            detect_server_capture({}, server_url="u")
 
 
 class TestDefaultHttpTransport(unittest.TestCase):

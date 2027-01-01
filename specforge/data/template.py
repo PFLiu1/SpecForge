@@ -273,6 +273,23 @@ TEMPLATE_REGISTRY.register(
     ),
 )
 
+# MiniMax-M3 renders every assistant turn as `]~b]ai\n`. The header stops
+# there: under adaptive thinking the model emits `<mm:think>` itself, so that
+# opener stays inside the loss. system_prompt is None because the tokenizer
+# template already emits the system preamble.
+TEMPLATE_REGISTRY.register(
+    name="minimax-m3",
+    template=ChatTemplate(
+        assistant_header="]~b]ai\n",
+        user_header="]~b]user\n",
+        system_prompt=None,
+        end_of_turn_token="[e~[\n",
+        parser_type="thinking",
+        enable_thinking=False,
+        ignore_token=["[e~["],
+    ),
+)
+
 TEMPLATE_REGISTRY.register(
     name="deepseek-v3",
     template=ChatTemplate(
@@ -365,6 +382,33 @@ TEMPLATE_REGISTRY.register(
     ),
 )
 
+# DeepSeek-V4.1 renders with the chat_template.jinja its repository ships.
+# The template emits </think> (chat / dropped-thinking turns) or <think>
+# (active thinking turns) as part of the prompt transition, never model output.
+TEMPLATE_REGISTRY.register(
+    name="deepseek-v4.1",
+    template=ChatTemplate(
+        assistant_header="<｜Assistant｜></think>",
+        user_header="<｜User｜>",
+        system_prompt=None,
+        end_of_turn_token="<｜end▁of▁sentence｜>",
+        parser_type="thinking",
+        enable_thinking=False,
+    ),
+)
+
+TEMPLATE_REGISTRY.register(
+    name="deepseek-v4.1-thinking",
+    template=ChatTemplate(
+        assistant_header="<｜Assistant｜><think>",
+        user_header="<｜User｜>",
+        system_prompt=None,
+        end_of_turn_token="<｜end▁of▁sentence｜>",
+        parser_type="thinking",
+        enable_thinking=True,
+    ),
+)
+
 TEMPLATE_REGISTRY.register(
     name="glm-5.2",
     template=ChatTemplate(
@@ -427,6 +471,21 @@ TEMPLATE_REGISTRY.register(
 )
 
 
+# Muse Spark renders through the target tokenizer. reasoning_content becomes
+# assistant to=self, closed by <|eom|>; the answer becomes assistant to=user,
+# closed by <|eot|>. Tool-call and commentary messages use the same shape with
+# a different recipient, so the muse parser masks each rendered span itself.
+TEMPLATE_REGISTRY.register(
+    name="muse",
+    template=ChatTemplate(
+        assistant_header=None,
+        user_header="<|start|>user<|message|>",
+        system_prompt=None,
+        end_of_turn_token=None,
+        parser_type="muse",
+    ),
+)
+
 TEMPLATE_REGISTRY.register(
     name="qwen3.5",
     template=ChatTemplate(
@@ -436,6 +495,48 @@ TEMPLATE_REGISTRY.register(
         end_of_turn_token="<|im_end|>\n",
         parser_type="thinking",
         enable_thinking=True,
+    ),
+)
+
+# Qwen3-VL Instruct models render plain assistant turns without a default system prompt.
+TEMPLATE_REGISTRY.register(
+    name="qwen3-vl",
+    template=ChatTemplate(
+        assistant_header="<|im_start|>assistant\n",
+        user_header="<|im_start|>user\n",
+        system_prompt=None,
+        end_of_turn_token="<|im_end|>\n",
+    ),
+)
+
+# Qwen4 uses Qwen4Tokenizer's Python Qwen4ChatEncoder rather than a Jinja
+# template. Every assistant turn renders as
+#   '<|im_start|>assistant\n<think>' + reasoning + '</think>' + content + tool_calls + '<|im_end|>\n'
+# with no newline after '<think>'. enable_thinking=None preserves Qwen4's native
+# default (reasoning_effort="high") while allowing per-row overrides.
+TEMPLATE_REGISTRY.register(
+    name="qwen4",
+    template=ChatTemplate(
+        assistant_header="<|im_start|>assistant\n<think>",
+        user_header="<|im_start|>user\n",
+        system_prompt=None,
+        end_of_turn_token="<|im_end|>",
+        parser_type="qwen4",
+        enable_thinking=None,
+    ),
+)
+
+# Non-thinking Qwen4 variant: forces enable_thinking=False (reasoning_effort="off"),
+# excluding prefilled empty '</think>' from the loss mask.
+TEMPLATE_REGISTRY.register(
+    name="qwen4-non-thinking",
+    template=ChatTemplate(
+        assistant_header="<|im_start|>assistant\n<think>",
+        user_header="<|im_start|>user\n",
+        system_prompt=None,
+        end_of_turn_token="<|im_end|>",
+        parser_type="qwen4",
+        enable_thinking=False,
     ),
 )
 
@@ -454,5 +555,36 @@ TEMPLATE_REGISTRY.register(
             "<|message_tool|>",
             "<|message_system|>",
         ],
+    ),
+)
+
+# IQuest-Q1 generation prefixes also mark where supervision begins. In plain
+# mode the empty think block is part of the prompt.
+IQUEST_Q1_THINKING_HEADER = "<|iquest_assistant|><think>"
+IQUEST_Q1_PLAIN_HEADER = IQUEST_Q1_THINKING_HEADER + "</think>"
+
+TEMPLATE_REGISTRY.register(
+    name="iquest-q1",
+    template=ChatTemplate(
+        assistant_header=IQUEST_Q1_PLAIN_HEADER,
+        user_header="<|iquest_user|>",
+        system_prompt=None,
+        end_of_turn_token="<|iquest_end|>",
+        parser_type="thinking",
+        assistant_pattern_type="think_prefix",
+        enable_thinking=False,
+    ),
+)
+
+TEMPLATE_REGISTRY.register(
+    name="iquest-q1-thinking",
+    template=ChatTemplate(
+        assistant_header=IQUEST_Q1_THINKING_HEADER,
+        user_header="<|iquest_user|>",
+        system_prompt=None,
+        end_of_turn_token="<|iquest_end|>",
+        parser_type="thinking",
+        assistant_pattern_type="think_prefix",
+        enable_thinking=True,
     ),
 )

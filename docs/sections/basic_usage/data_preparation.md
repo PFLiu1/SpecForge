@@ -88,7 +88,9 @@ python scripts/regenerate_train_data.py \
     --output-file-path ./cache/dataset/sharegpt_train_regen.jsonl
 ```
 
-For reasoning models, add `--reasoning save` to store `reasoning_content` in the regenerated dataset. To use a reasoning model with thinking disabled, add `--reasoning disable`, which forwards `chat_template_kwargs.enable_thinking=false` to the SGLang server and does not save `reasoning_content`.
+For an output file named `train.jsonl`, the script writes `train_error.jsonl`, `train_skipped.jsonl`, and `train_checkpoint.sqlite3` in the same directory. Use `--resume` with the same input order, generation settings, and output filename to reuse pending results. A fresh run overwrites these outputs and clears the checkpoint.
+
+For reasoning models, add `--reasoning save` to store `reasoning_content` in the regenerated dataset (forwarding `chat_template_kwargs={"enable_thinking": true, "thinking": true}`). To use a reasoning model with thinking disabled, add `--reasoning disable`, which forwards `chat_template_kwargs={"enable_thinking": false, "thinking": false}` to the SGLang server and does not save `reasoning_content`.
 
 ### Multi-turn structured reasoning
 
@@ -147,7 +149,7 @@ bash examples/data_regeneration/run_qwen_sharegpt_regeneration.sh
 ```
 
 This profile sets temperature to zero, disables thinking through
-`chat_template_kwargs.enable_thinking=false`, and rejects non-empty structured
+`chat_template_kwargs` (`enable_thinking=false`, `thinking=false`), and rejects non-empty structured
 reasoning in successful rows.
 
 For Qwen3.6-27B structured-reasoning regeneration, start SGLang with the Qwen3
@@ -210,11 +212,11 @@ bash examples/data_regeneration/run_qwen_sharegpt_regeneration.sh
 
 ## Prepare your own dataset
 
-Besides the provided datasets, you can also prepare your own dataset. We support two formats:
+Besides the provided datasets, you can also prepare your own dataset. We support three formats:
 
 ### Option 1: Conversation Format
 
-You should prepare the dataset in jsonl format and the schema should look like this:
+You should prepare the dataset in JSONL format (one JSON object per line). A minimal conversation row looks like this:
 
 ```json
 {
@@ -224,9 +226,159 @@ You should prepare the dataset in jsonl format and the schema should look like t
             "role": "user | assistant",
             "content": "The message content"
         }
-    ],
+    ]
 }
 ```
+
+#### Qwen3 non-thinking conversations
+
+For plain answers with hybrid Qwen3 models such as Qwen3-4B and Qwen3-8B,
+use `data.chat_template: qwen3-instruct`. The tokenizer can insert an empty
+`<think>\n\n</think>\n\n` before the answer. This template keeps those tokens
+in the context, excludes them from the loss, and leaves the system prompt
+empty when the conversation omits it. For reasoning traces, see
+`qwen3-thinking`.
+
+For offline training, pass `--chat-template qwen3-instruct` during capture.
+When changing templates, regenerate the features in a fresh output directory
+because the saved features already include the loss masks.
+
+#### Multi-turn reasoning, tool calling, and per-row controls (e.g., Qwen4)
+
+In addition to `conversations`, each JSONL row may include optional top-level columns:
+
+- `tools`: list of OpenAI-format tool definitions (or a JSON-encoded list string).
+- Per-row template controls forwarded to the parser when present and non-`null` (rows that omit a column or set it to `null` fall back to the chat template's default):
+  - For `qwen4` and `qwen4-non-thinking`: `reasoning_effort` (`"off" | "low" | "high" | "xhigh"`), `enable_thinking` (`true | false`), and `preserve_thinking` (`true | false`).
+  - Use `data.chat_template: qwen4` as the default template: it leaves `enable_thinking` unset (`None`, defaulting to Qwen4's native `reasoning_effort="high"`) so a single dataset can mix thinking and non-thinking rows via per-row `reasoning_effort` / `enable_thinking`. Use `data.chat_template: qwen4-non-thinking` to force `reasoning_effort="off"` across datasets that do not specify it. Conflicting `enable_thinking` and `reasoning_effort` values on the same row raise `ValueError`.
+- Message fields inside `conversations`: `role` (`system`, `developer`, `user`, `assistant`, `tool`; ShareGPT `from`/`value` keys are also accepted), `content`, `reasoning_content` (alias `reasoning`), `tool_calls`, `name`, and `tool_call_id`.
+- `content` is a string, or a list of text parts when the selected chat template accepts structured content blocks (for example `qwen4` or multimodal templates such as Qwen-VL). Image and video parts need [`data.media_kinds`](#images-and-video). Any other media part is an error.
+
+Below are two multi-turn example rows (pretty-printed for readability; store each object on a single line in `.jsonl`) that can live in the same dataset with `data.chat_template: qwen4`:
+
+```json
+{
+  "id": "example-1",
+  "reasoning_effort": "high",
+  "preserve_thinking": true,
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "get_weather",
+        "description": "Get current weather by city name",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "city": { "type": "string" }
+          },
+          "required": ["city"]
+        }
+      }
+    }
+  ],
+  "conversations": [
+    { "role": "system", "content": "You are a helpful assistant." },
+    { "role": "user", "content": "What is the weather in Beijing today?" },
+    {
+      "role": "assistant",
+      "reasoning_content": "The user asks for Beijing's weather; call get_weather.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_1",
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "arguments": "{\"city\": \"Beijing\"}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "name": "get_weather",
+      "content": "{\"temp_c\": 22, \"condition\": \"Sunny\"}"
+    },
+    {
+      "role": "assistant",
+      "reasoning_content": "The tool returned 22C and sunny. Summarize for the user.",
+      "content": "It is sunny and 22C in Beijing today."
+    },
+    { "role": "user", "content": "What should I wear?" },
+    {
+      "role": "assistant",
+      "reasoning_content": "22C sunny weather is mild; light layers work well.",
+      "content": "A light long-sleeve shirt or a t-shirt with a light jacket."
+    }
+  ]
+}
+```
+
+```json
+{
+  "id": "example-2",
+  "reasoning_effort": "off",
+  "conversations": [
+    { "role": "user", "content": "Explain speculative decoding in one sentence." },
+    {
+      "role": "assistant",
+      "content": "Speculative decoding uses a small draft model to propose multiple tokens that the target model verifies in parallel."
+    },
+    { "role": "user", "content": "Does it change the output distribution?" },
+    {
+      "role": "assistant",
+      "content": "No, lossless verification preserves the exact target model distribution."
+    }
+  ]
+}
+```
+
+#### Images and video
+
+A user message may mix text with images and videos. Text-only rows can live in the same dataset:
+
+```json
+{
+  "id": "example-3",
+  "conversations": [
+    {
+      "role": "user",
+      "content": [
+        { "type": "image", "image": "/data/images/chart.png" },
+        { "type": "video", "video": "https://example.com/clip.mp4" },
+        { "type": "text", "text": "Does the clip match the chart?" }
+      ]
+    },
+    { "role": "assistant", "content": "Yes, both show a rising trend." }
+  ]
+}
+```
+
+Name the kinds in `data.media_kinds`. [`qwen3.5-4b-dflash-image-video.yaml`](https://github.com/sgl-project/SpecForge/blob/main/examples/configs/online/disaggregated/managed-local/qwen3.5-4b-dflash-image-video.yaml) is a complete recipe:
+
+```yaml
+data:
+  train_data_path: ./cache/dataset/image_video_train.jsonl
+  media_kinds: [image, video]
+  chat_template: qwen3.5
+  max_length: 8192
+training:
+  max_steps: 10000
+```
+
+- **References** are absolute paths, `file://` URLs or `http(s)` URLs, not inline base64. The capture server opens them, so a path must exist on the server's machine.
+- **Settings for one input**, such as `fps`, `max_pixels` or `detail`, are an error. SGLang samples frames and resizes images with one server-wide configuration.
+- **Text is optional.** A user message may contain only media.
+- **Replies** are text. Media in an assistant message is an error.
+- **`data.max_length`** counts tokens after media expands. Longer prompts are skipped. So are prompts whose media the server cannot read, or whose text contains a literal placeholder such as `<|image_pad|>`. The producer logs the first reason, and stops the run once more than `data.max_skipped_fraction` of the prompts are skipped.
+- **`training.max_steps` or `training.total_steps`** is required, because skipped prompts make the number of samples unknown in advance.
+- **Drafts**: DFlash, DFlash2, DSpark and Domino, without `spec_config.mtp`.
+- **Targets**: Qwen3.5 with `chat_template: qwen3.5`. Qwen3-VL Instruct models use `chat_template: qwen3-vl`, but the pinned SGLang cannot start its dense models as capture servers: `Qwen3VLForConditionalGeneration.set_dflash_layers_to_capture` calls a method that their language model lacks. [sgl-project/sglang#60437](https://github.com/sgl-project/sglang/pull/60437) fixes it.
+- **Audio** is not supported yet.
+
+A managed capture server needs no extra setting. Start an external one without `--skip-tokenizer-init`, and give every server the same `--mm-process-config`, which controls image resizing and video frame sampling.
 
 ### Option 2: Pre-formatted Text Format
 
@@ -239,23 +391,45 @@ If you already have conversations formatted with a specific chat template, you c
 }
 ```
 
-This format is useful when you have pre-formatted prompts that were used during training of the target model and have raw generations from the target model.
+Set `data.is_preformatted: true` and match `data.chat_template` to the
+format of the text. The ChatML example above uses `qwen`.
 
-To use preformatted datasets, set `data.is_preformatted: true` in the run
-config. `data.chat_template` is still required and must match the template used
-to create the text. SpecForge uses it to identify assistant spans and build the
-loss mask.
+Prefer structured `conversations` when messages quote chat markers.
+SpecForge can distinguish a quoted assistant header in a user message from
+the start of a real answer, and keep the text after a literal `<|im_end|>`
+in an answer. A preformatted `text` string loses that distinction.
+
+To rebuild cached samples affected by quoted markers without modifying the
+input file, clear the dataset cache directory or set a new `data.cache_key`
+(`--cache-key`).
 
 ```bash
 # After copying an online disaggregated example YAML, set these data fields:
 # data:
 #   train_data_path: ./your_preformatted_dataset.jsonl
 #   is_preformatted: true
-#   chat_template: llama3
+#   chat_template: qwen
 specforge train --config ./my-eagle3-disaggregated.yaml
 ```
 
+### Option 3: Pre-tokenized Format
+
+If you already captured exact token IDs and supervision masks (for example from an inference server or custom chat template), pass them directly as JSONL or a top-level JSON array:
+
+```json
+{"input_ids": [1, 2, 3], "loss_mask": [0, 0, 1]}
+```
+
+This format works both for online training (`data.prompts_path` / `data.train_data_path`) and offline feature capture (`scripts/prepare_hidden_states.py --data-path`). The first row determines the file format, so every row must provide equal-length `input_ids` (non-negative token IDs within `[0, vocab_size)`) and `loss_mask` (`0` or `1` per token). When a row includes both `input_ids`/`loss_mask` and `conversations` or `text`, `input_ids` and `loss_mask` take precedence. Token IDs are never re-rendered or re-tokenized: no registered `chat_template` is required, and `is_preformatted` / `train_only_last_turn` do not alter them. Rows are right-truncated to `max_length` and dropped when no supervised token remains.
+
 ## Prepare offline target features
+
+First start a compatible SGLang plugin capture server and Mooncake using the
+[offline capture guide](offline_capture.md). The commands below
+are CPU clients; `--server-urls` must point to servers configured for the same
+target, capture method and layer IDs. TP and attention-backend flags belong to
+the server. Optional `torchrun --standalone --nproc_per_node=N` launches N CPU
+clients with non-overlapping dataset shards.
 
 Offline EAGLE3, DFlash, DFlash2, Domino, and DSpark runs consume
 target features created by `scripts/prepare_hidden_states.py`. Select the same
@@ -265,16 +439,14 @@ the target layers captured and the checkpoint schema. For example, prepare the
 checked-in Qwen3-8B DFlash recipe with:
 
 ```bash
-torchrun --nproc_per_node=8 \
-    scripts/prepare_hidden_states.py \
-    --strategy dflash \
+python scripts/prepare_hidden_states.py \
+    --server-urls http://127.0.0.1:30000 \
     --target-model-path Qwen/Qwen3-8B \
-    --draft-model-config configs/qwen3-8b-dflash.json \
+    --draft specforge/config/draft/presets/qwen3-8b-dflash.yaml \
     --data-path ./cache/dataset/sharegpt_train.jsonl \
     --output-path ./cache/hidden_states/qwen3-8b-dflash-sharegpt \
-    --chat-template qwen \
+    --chat-template qwen3-instruct \
     --max-length 3072 \
-    --tp-size 1 \
     --batch-size 32
 ```
 
@@ -282,56 +454,28 @@ Use these strategy/model pairs for the checked-in offline colocated recipes:
 
 | Strategy | Target model | Draft config | Output path used by the recipe |
 | --- | --- | --- | --- |
-| EAGLE3 | `Qwen/Qwen3-8B` | `configs/qwen3-8b-eagle3.json` | `cache/hidden_states/qwen3-8b-sharegpt` |
-| DFlash | `Qwen/Qwen3-8B` | `configs/qwen3-8b-dflash.json` | `cache/hidden_states/qwen3-8b-dflash-sharegpt` |
-| Domino | `Qwen/Qwen3-8B` | `configs/qwen3-8b-domino.json` | `cache/hidden_states/qwen3-8b-domino-sharegpt` |
-| DSpark | `Qwen/Qwen3-4B` | `configs/qwen3-4b-dspark.json` | `cache/hidden_states/qwen3-4b-dspark-sharegpt` |
+| EAGLE3 | `Qwen/Qwen3-8B` | `specforge/config/draft/presets/qwen3-8b-eagle3.yaml` | `cache/hidden_states/qwen3-8b-sharegpt` |
+| DFlash | `Qwen/Qwen3-8B` | `specforge/config/draft/presets/qwen3-8b-dflash.yaml` | `cache/hidden_states/qwen3-8b-dflash-sharegpt` |
+| Domino | `Qwen/Qwen3-8B` | `specforge/config/draft/presets/qwen3-8b-domino.yaml` | `cache/hidden_states/qwen3-8b-domino-sharegpt` |
+| DSpark | `Qwen/Qwen3-4B` | `specforge/config/draft/presets/qwen3-4b-dspark.yaml` | `cache/hidden_states/qwen3-4b-dspark-sharegpt` |
 
-`--strategy` defaults to `eagle3` for compatibility. Pass it explicitly in
-reproducible jobs. `--draft-model-config` is required for Domino and DSpark;
-passing the same explicit config used by training is recommended for every
-strategy. Capture layers come from the resolved draft config. EAGLE3 retains
-target-derived defaults for legacy configs that do not define
-`eagle_config.eagle_aux_hidden_state_layer_ids`.
+Pass either `--draft` (a canonical draft YAML, including the presets; the
+architecture's default objective and loss apply) or `-c RUN.yaml` (a canonical
+run file; capture then follows its draft, objective options, loss and
+weighting). Capture layers and output feature names are resolved from that
+complete draft. Options that change the required teacher features, such as
+DFlash's `objective_options.teacher_metrics`, are set in the run file.
 
-Each output record contains the strategy's exact offline feature contract:
-
-| Strategy | Tensors in each `.ckpt` or `.ckpt.gz` record |
-| --- | --- |
-| EAGLE3 | `input_ids`, `loss_mask`, `hidden_state`, `aux_hidden_state` |
-| DFlash, DFlash2, and Domino | `input_ids`, `loss_mask`, `hidden_states` |
-| DSpark | `input_ids`, `loss_mask`, `hidden_states`, `target_last_hidden_states` |
-
-For the DFlash family, `hidden_states` concatenates the target layers selected
-by the draft config. DSpark additionally stores the target model's final hidden
-state for its L1 and confidence objectives. Keep each strategy in a separate
-output directory; the offline reader validates the contract instead of
-silently adapting incompatible features.
-
-DFlash2 feature preparation still uses `--strategy dflash`; pass a
-`DFlash2DraftModel` config such as `configs/qwen3.6-27b-dflash2.json` so capture
-uses the intended `target_layer_ids`. Its convolution, selector, and selector
-loss schedule are draft/trainer concerns and do not add tensors to the offline
-record.
-
-D-PACE uses `training.strategy: dflash` and the DFlash feature schema. DTA also
-uses `--strategy dflash`, but feature preparation must receive its DTA draft
-config so the captured layer contract matches the training run.
-
-For preformatted input, add `--is-preformatted` to the same command and keep
-`--chat-template` aligned with the template already applied to the text:
+To capture the preformatted ChatML example with the same Qwen3-8B server,
+override the input format and use a separate directory.
 
 ```bash
-torchrun --nproc_per_node=8 \
-    scripts/prepare_hidden_states.py \
-    --strategy eagle3 \
-    --target-model-path meta-llama/Llama-3.1-8B-Instruct \
-    --draft-model-config configs/llama3-8B-eagle3.json \
+python scripts/prepare_hidden_states.py \
+    -c examples/configs/offline/colocated/qwen3-8b-dflash.yaml \
+    --server-urls http://127.0.0.1:30000 \
     --data-path ./your_preformatted_dataset.jsonl \
-    --output-path ./cache/hidden_states/llama3.1-8b-eagle3 \
-    --chat-template llama3 \
-    --is-preformatted \
-    --max-length 2048
+    --output-path ./cache/hidden_states/qwen3-8b-dflash-preformatted \
+    --is-preformatted
 ```
 
 The preparation world size only parallelizes capture. The subsequent offline
@@ -355,3 +499,5 @@ If you have multiple datasets, you can just merge them into the one jsonl file. 
 ```bash
 cat dataset1.jsonl dataset2.jsonl > merged_dataset.jsonl
 ```
+
+For D-PAL, pass the training YAML to offline capture so it records final teacher hidden states as well as auxiliary features. See the [D-PAL weighting](/concepts/dpal).

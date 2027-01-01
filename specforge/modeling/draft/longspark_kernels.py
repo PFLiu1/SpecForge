@@ -26,6 +26,16 @@ _BLOCK_N = 32
 if triton is not None:
 
     @triton.jit
+    def _weighted_dot(x, y):
+        # Retain the low part of FP32 weights and upstream gradients.
+        hi = x.to(y.dtype)
+        result = tl.dot(hi, y, input_precision="ieee")
+        if tl.constexpr(y.dtype != tl.float32):
+            lo = (x - hi.to(tl.float32)).to(y.dtype)
+            result += tl.dot(lo, y)
+        return result
+
+    @triton.jit
     def _window_attention_fwd_kernel(
         query_ptr,
         key_ptr,
@@ -52,15 +62,19 @@ if triton is not None:
         HEAD_DIM: tl.constexpr,
         WINDOW: tl.constexpr,
         SCALE: tl.constexpr,
+        BLOCK_M: tl.constexpr,
         BLOCK_D: tl.constexpr,
         BLOCK_N: tl.constexpr,
     ):
-        row_id = tl.program_id(0)
-        query_row = row_id % QUERY_ROWS
-        anchor_head = row_id // QUERY_ROWS
-        query_head = anchor_head % QUERY_HEADS
-        anchor = anchor_head // QUERY_HEADS
-        kv_head = query_head // (QUERY_HEADS // KV_HEADS)
+        tile = tl.program_id(0)
+        anchor = tile // KV_HEADS
+        kv_head = tile % KV_HEADS
+        ROWS: tl.constexpr = (QUERY_HEADS // KV_HEADS) * QUERY_ROWS
+        m = tl.arange(0, BLOCK_M)
+        valid = m < ROWS
+        row_id = tile * ROWS + m
+        query_head = kv_head * (QUERY_HEADS // KV_HEADS) + m // QUERY_ROWS
+        query_row = m % QUERY_ROWS
 
         source = tl.load(source_ptr + anchor)
         prefix_length = tl.load(length_ptr + anchor)
@@ -71,16 +85,16 @@ if triton is not None:
         dimension_mask = offsets_d < HEAD_DIM
         query_offsets = (
             anchor * stride_qa
-            + query_head * stride_qh
-            + query_row * stride_qr
-            + offsets_d * stride_qd
+            + query_head[:, None] * stride_qh
+            + query_row[:, None] * stride_qr
+            + offsets_d[None, :] * stride_qd
         )
-        query = tl.load(query_ptr + query_offsets, mask=dimension_mask, other=0.0)
-        query = query.to(tl.float32)
+        row_mask = valid[:, None] & dimension_mask[None, :]
+        query = tl.load(query_ptr + query_offsets, mask=row_mask, other=0.0)
 
-        running_max = -float("inf")
-        running_sum = 0.0
-        accumulator = tl.zeros((BLOCK_D,), dtype=tl.float32)
+        running_max = tl.full((BLOCK_M,), -float("inf"), tl.float32)
+        running_sum = tl.zeros((BLOCK_M,), tl.float32)
+        accumulator = tl.zeros((BLOCK_M, BLOCK_D), dtype=tl.float32)
         offsets_n = tl.arange(0, BLOCK_N)
 
         for token_begin in range(0, WINDOW, BLOCK_N):
@@ -97,15 +111,15 @@ if triton is not None:
                 key_ptr + key_offsets,
                 mask=token_mask[:, None] & dimension_mask[None, :],
                 other=0.0,
-            ).to(tl.float32)
-            scores = tl.sum(keys * query[None, :], axis=1) * SCALE
-            scores = tl.where(token_mask, scores, -float("inf"))
+            )
+            scores = tl.dot(query, tl.trans(keys), input_precision="ieee") * SCALE
+            scores = tl.where(token_mask[None, :], scores, -float("inf"))
 
-            block_max = tl.max(scores, axis=0)
+            block_max = tl.max(scores, axis=1)
             next_max = tl.maximum(running_max, block_max)
             previous_scale = tl.exp(running_max - next_max)
-            probabilities = tl.exp(scores - next_max)
-            probabilities = tl.where(token_mask, probabilities, 0.0)
+            probabilities = tl.exp(scores - next_max[:, None])
+            probabilities = tl.where(token_mask[None, :], probabilities, 0.0)
 
             value_offsets = (
                 source * stride_vs
@@ -117,21 +131,19 @@ if triton is not None:
                 value_ptr + value_offsets,
                 mask=token_mask[:, None] & dimension_mask[None, :],
                 other=0.0,
-            ).to(tl.float32)
-            accumulator = accumulator * previous_scale + tl.sum(
-                probabilities[:, None] * values,
-                axis=0,
             )
+            accumulator = accumulator * previous_scale[:, None]
+            accumulator += _weighted_dot(probabilities, values)
             running_sum = running_sum * previous_scale + tl.sum(
                 probabilities,
-                axis=0,
+                axis=1,
             )
             running_max = next_max
 
-        output = accumulator / running_sum
-        output_offsets = row_id * HEAD_DIM + offsets_d
-        tl.store(output_ptr + output_offsets, output, mask=dimension_mask)
-        tl.store(lse_ptr + row_id, running_max + tl.log(running_sum))
+        output = accumulator / running_sum[:, None]
+        output_offsets = row_id[:, None] * HEAD_DIM + offsets_d[None, :]
+        tl.store(output_ptr + output_offsets, output, mask=row_mask)
+        tl.store(lse_ptr + row_id, running_max + tl.log(running_sum), mask=valid)
 
     @triton.jit
     def _window_attention_bwd_dq_kernel(
@@ -163,15 +175,19 @@ if triton is not None:
         HEAD_DIM: tl.constexpr,
         WINDOW: tl.constexpr,
         SCALE: tl.constexpr,
+        BLOCK_M: tl.constexpr,
         BLOCK_D: tl.constexpr,
         BLOCK_N: tl.constexpr,
     ):
-        row_id = tl.program_id(0)
-        query_row = row_id % QUERY_ROWS
-        anchor_head = row_id // QUERY_ROWS
-        query_head = anchor_head % QUERY_HEADS
-        anchor = anchor_head // QUERY_HEADS
-        kv_head = query_head // (QUERY_HEADS // KV_HEADS)
+        tile = tl.program_id(0)
+        anchor = tile // KV_HEADS
+        kv_head = tile % KV_HEADS
+        ROWS: tl.constexpr = (QUERY_HEADS // KV_HEADS) * QUERY_ROWS
+        m = tl.arange(0, BLOCK_M)
+        valid = m < ROWS
+        row_id = tile * ROWS + m
+        query_head = kv_head * (QUERY_HEADS // KV_HEADS) + m // QUERY_ROWS
+        query_row = m % QUERY_ROWS
 
         source = tl.load(source_ptr + anchor)
         prefix_length = tl.load(length_ptr + anchor)
@@ -182,24 +198,24 @@ if triton is not None:
         dimension_mask = offsets_d < HEAD_DIM
         query_offsets = (
             anchor * stride_qa
-            + query_head * stride_qh
-            + query_row * stride_qr
-            + offsets_d * stride_qd
+            + query_head[:, None] * stride_qh
+            + query_row[:, None] * stride_qr
+            + offsets_d[None, :] * stride_qd
         )
-        query = tl.load(query_ptr + query_offsets, mask=dimension_mask, other=0.0)
-        query = query.to(tl.float32)
-        output_offsets = row_id * HEAD_DIM + offsets_d
-        output = tl.load(output_ptr + output_offsets, mask=dimension_mask, other=0.0)
+        row_mask = valid[:, None] & dimension_mask[None, :]
+        query = tl.load(query_ptr + query_offsets, mask=row_mask, other=0.0)
+        output_offsets = row_id[:, None] * HEAD_DIM + offsets_d[None, :]
+        output = tl.load(output_ptr + output_offsets, mask=row_mask, other=0.0)
         grad_output = tl.load(
             grad_output_ptr + output_offsets,
-            mask=dimension_mask,
+            mask=row_mask,
             other=0.0,
         )
-        logsumexp = tl.load(lse_ptr + row_id)
-        grad_logsumexp = tl.load(grad_lse_ptr + row_id)
-        output_dot = tl.sum(grad_output * output, axis=0)
+        logsumexp = tl.load(lse_ptr + row_id, mask=valid, other=0.0)
+        grad_logsumexp = tl.load(grad_lse_ptr + row_id, mask=valid, other=0.0)
+        output_dot = tl.sum(grad_output * output, axis=1)
 
-        grad_query = tl.zeros((BLOCK_D,), dtype=tl.float32)
+        grad_query = tl.zeros((BLOCK_M, BLOCK_D), dtype=tl.float32)
         offsets_n = tl.arange(0, BLOCK_N)
         for token_begin in range(0, WINDOW, BLOCK_N):
             token_offsets = token_begin + offsets_n
@@ -215,10 +231,10 @@ if triton is not None:
                 key_ptr + key_offsets,
                 mask=token_mask[:, None] & dimension_mask[None, :],
                 other=0.0,
-            ).to(tl.float32)
-            scores = tl.sum(keys * query[None, :], axis=1) * SCALE
-            probabilities = tl.exp(scores - logsumexp)
-            probabilities = tl.where(token_mask, probabilities, 0.0)
+            )
+            scores = tl.dot(query, tl.trans(keys), input_precision="ieee") * SCALE
+            probabilities = tl.exp(scores - logsumexp[:, None])
+            probabilities = tl.where(token_mask[None, :], probabilities, 0.0)
 
             value_offsets = (
                 source * stride_vs
@@ -230,12 +246,14 @@ if triton is not None:
                 value_ptr + value_offsets,
                 mask=token_mask[:, None] & dimension_mask[None, :],
                 other=0.0,
-            ).to(tl.float32)
-            value_dot = tl.sum(values * grad_output[None, :], axis=1)
-            score_gradient = probabilities * (value_dot - output_dot + grad_logsumexp)
-            grad_query += tl.sum(score_gradient[:, None] * keys, axis=0) * SCALE
+            )
+            value_dot = _weighted_dot(grad_output, tl.trans(values))
+            score_gradient = probabilities * (
+                value_dot - output_dot[:, None] + grad_logsumexp[:, None]
+            )
+            grad_query += _weighted_dot(score_gradient, keys) * SCALE
 
-        tl.store(grad_query_ptr + output_offsets, grad_query, mask=dimension_mask)
+        tl.store(grad_query_ptr + output_offsets, grad_query, mask=row_mask)
 
 
 def _validate_inputs(
@@ -322,8 +340,9 @@ class _RecentWindowAttention(torch.autograd.Function):
             device=query.device,
             dtype=torch.float32,
         )
-        block_d = triton.next_power_of_2(head_dim)
-        grid = (anchors * query_heads * query_rows,)
+        block_d = max(16, triton.next_power_of_2(head_dim))
+        rows = query_heads // keys.shape[1] * query_rows
+        grid = (anchors * keys.shape[1],)
         _window_attention_fwd_kernel[grid](
             query,
             keys,
@@ -341,6 +360,7 @@ class _RecentWindowAttention(torch.autograd.Function):
             HEAD_DIM=head_dim,
             WINDOW=window,
             SCALE=scale,
+            BLOCK_M=max(16, triton.next_power_of_2(rows)),
             BLOCK_D=block_d,
             BLOCK_N=_BLOCK_N,
             num_warps=4,
@@ -388,8 +408,9 @@ class _RecentWindowAttention(torch.autograd.Function):
             dtype=torch.float32,
         )
         anchors, query_heads, query_rows, head_dim = query.shape
-        block_d = triton.next_power_of_2(head_dim)
-        grid = (anchors * query_heads * query_rows,)
+        block_d = max(16, triton.next_power_of_2(head_dim))
+        rows = query_heads // keys.shape[1] * query_rows
+        grid = (anchors * keys.shape[1],)
         _window_attention_bwd_dq_kernel[grid](
             query,
             keys,
@@ -410,6 +431,7 @@ class _RecentWindowAttention(torch.autograd.Function):
             HEAD_DIM=head_dim,
             WINDOW=ctx.window,
             SCALE=ctx.scale,
+            BLOCK_M=max(16, triton.next_power_of_2(rows)),
             BLOCK_D=block_d,
             BLOCK_N=_BLOCK_N,
             num_warps=4,

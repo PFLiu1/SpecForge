@@ -21,7 +21,7 @@ import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
-from .longspark_kernels import recent_window_attention
+from .longspark_kernels import recent_window_attention, tl, triton
 
 # Temporary-memory bounds for reading the global memory over long prefixes.
 # They only change how the computation is chunked, not its result.
@@ -276,6 +276,136 @@ class GlobalMemory(nn.Module):
         )
 
 
+_PREFIX_SCAN_BLOCK_T = 32
+_PREFIX_SCAN_BLOCK_D = 32
+_PREFIX_SCAN_MAX_LOGIT_SPAN = 60.0
+
+
+if triton is not None:
+
+    @triton.jit
+    def _prefix_values_scan_kernel(
+        weights_ptr,
+        values_ptr,
+        ends_ptr,
+        out_ptr,
+        SEQ_LEN: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        NUM_ANCHORS,
+        GROUP_SIZE: tl.constexpr,
+        REVERSE: tl.constexpr,
+        BLOCK_T: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Forward prefix sum or reverse suffix scan over frozen target values.
+
+        Each program processes one (query_slot, channel_tile) pair. ``ends_ptr``
+        maps each token index to its unique anchor output row, or ``-1`` if no
+        anchor terminates at that token.
+        """
+        query_idx = tl.program_id(0)
+        dim_tile = tl.program_id(1)
+        dim_offsets = dim_tile * BLOCK_D + tl.arange(0, BLOCK_D)
+        kv_idx = query_idx // GROUP_SIZE
+        carry = tl.zeros((BLOCK_D,), dtype=tl.float32)
+
+        for block_idx in range(0, tl.cdiv(SEQ_LEN, BLOCK_T)):
+            if REVERSE:
+                token_offsets = (
+                    SEQ_LEN - 1 - block_idx * BLOCK_T - tl.arange(0, BLOCK_T)
+                )
+            else:
+                token_offsets = block_idx * BLOCK_T + tl.arange(0, BLOCK_T)
+            valid = (token_offsets >= 0) & (token_offsets < SEQ_LEN)
+            end_row = tl.load(ends_ptr + token_offsets, mask=valid, other=-1)
+            val_offsets = (
+                kv_idx * SEQ_LEN + token_offsets[:, None]
+            ) * HEAD_DIM + dim_offsets[None, :]
+            values = tl.load(
+                values_ptr + val_offsets, mask=valid[:, None], other=0.0
+            ).to(tl.float32)
+            out_offsets = (
+                query_idx * NUM_ANCHORS + end_row[:, None]
+            ) * HEAD_DIM + dim_offsets[None, :]
+            if REVERSE:
+                term = tl.load(
+                    out_ptr + out_offsets, mask=end_row[:, None] >= 0, other=0.0
+                )
+            else:
+                weight = tl.load(
+                    weights_ptr + query_idx * SEQ_LEN + token_offsets,
+                    mask=valid,
+                    other=0.0,
+                )
+                term = weight[:, None] * values
+
+            running = tl.cumsum(term, axis=0) + carry[None, :]
+            carry += tl.sum(term, axis=0)
+            if REVERSE:
+                grad_w = tl.sum(running * values, axis=1)
+                grad_offsets = (
+                    dim_tile * tl.num_programs(0) + query_idx
+                ) * SEQ_LEN + token_offsets
+                tl.store(weights_ptr + grad_offsets, grad_w, mask=valid)
+            else:
+                tl.store(out_ptr + out_offsets, running, mask=end_row[:, None] >= 0)
+
+
+class _PrefixValues(torch.autograd.Function):
+    """Exact prefix weighted sum ``Y[a] = sum_{t <= end[a]} w[t] * V[t]``."""
+
+    @staticmethod
+    def forward(ctx, weights, values, ends, num_unique, group_size):
+        num_queries, seq_len = weights.shape
+        head_dim = values.shape[-1]
+        out = weights.new_empty(num_queries, num_unique, head_dim)
+        ctx.save_for_backward(values, ends)
+        ctx.group_size = group_size
+        grid = (num_queries, head_dim // _PREFIX_SCAN_BLOCK_D)
+        with torch.cuda.device(weights.device):
+            _prefix_values_scan_kernel[grid](
+                weights.contiguous(),
+                values,
+                ends,
+                out,
+                SEQ_LEN=seq_len,
+                HEAD_DIM=head_dim,
+                NUM_ANCHORS=num_unique,
+                GROUP_SIZE=group_size,
+                REVERSE=False,
+                BLOCK_T=_PREFIX_SCAN_BLOCK_T,
+                BLOCK_D=_PREFIX_SCAN_BLOCK_D,
+                num_warps=4,
+            )
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        # dL/dw[t] = <V[t], sum_{a: end[a] >= t} dL/dY[a]>.
+        values, ends = ctx.saved_tensors
+        num_queries, num_unique, head_dim = grad_out.shape
+        seq_len = ends.numel()
+        num_tiles = head_dim // _PREFIX_SCAN_BLOCK_D
+        partial_grad_w = grad_out.new_empty(num_tiles, num_queries, seq_len)
+        grid = (num_queries, num_tiles)
+        with torch.cuda.device(grad_out.device):
+            _prefix_values_scan_kernel[grid](
+                partial_grad_w,
+                values,
+                ends,
+                grad_out.contiguous(),
+                SEQ_LEN=seq_len,
+                HEAD_DIM=head_dim,
+                NUM_ANCHORS=num_unique,
+                GROUP_SIZE=ctx.group_size,
+                REVERSE=True,
+                BLOCK_T=_PREFIX_SCAN_BLOCK_T,
+                BLOCK_D=_PREFIX_SCAN_BLOCK_D,
+                num_warps=4,
+            )
+        return partial_grad_w.sum(dim=0), None, None, None, None
+
+
 class TargetContext:
     """Captured target K/V for one batch, shared by all draft layers."""
 
@@ -322,7 +452,9 @@ class TargetContext:
         self.global_queries = global_memory.expand(
             anchors, device=keys.device, dtype=keys.dtype
         )
+        self._cached_rows = tuple(self._source_rows())
         self.memory = self._read_global_memory()
+        self._memory_output = self.memory.output()
 
     @property
     def batch_size(self) -> int:
@@ -356,6 +488,85 @@ class TargetContext:
 
     def _read_global_memory(self) -> SoftmaxState:
         """Read the global memory of every anchor over its full prefix."""
+        batch, layers, heads, slots, dim = self.global_queries.shape
+        kv_heads, length = self.keys.shape[2:4]
+        if (
+            triton is not None
+            and self.keys.is_cuda
+            and dim == 128
+            and self.keys.dtype in (torch.float32, torch.bfloat16)
+            and self.values.dtype == self.keys.dtype
+            and not self.values.requires_grad
+            and not self.keys.requires_grad
+            and heads % kv_heads == 0
+            and batch >= 16
+            and length > 0
+        ):
+            # Non-prefix masks still require the general attention path.
+            mask = self.prefix_mask
+            if not (mask[:, 1:] & ~mask[:, :-1]).any():
+                result = self._shared_prefix()
+                if result is not None:
+                    return result
+        return self._general_read()
+
+    def _shared_prefix(self) -> Optional[SoftmaxState]:
+        """Compute prefix-shared Global16 summaries via a single scan per source."""
+        _, layers, heads, slots, dim = self.global_queries.shape
+        kv_heads, length = self.keys.shape[2:4]
+        group_size = (heads // kv_heads) * slots
+        # All anchor queries are expansions of the same learned parameter.
+        query = self.global_queries[0].reshape(layers * kv_heads, group_size, dim)
+        pieces = []
+        order = []
+        for source, rows in self._cached_rows:
+            end = self.prefix_mask.index_select(0, rows).sum(dim=1) - 1
+            unique_ends, inverse = end.unique(sorted=True, return_inverse=True)
+            ends_map = end.new_full((length,), -1)
+            ends_map[unique_ends] = torch.arange(unique_ends.numel(), device=end.device)
+            keys = self.keys[source].reshape(layers * kv_heads, length, dim)
+            scores = torch.bmm(query, keys.transpose(1, 2)).reshape(-1, length)
+            scores = scores.float() * (dim**-0.5)
+            # A fixed shift allows additive prefix scans; fall back if the logit
+            # span could overflow/underflow exp in FP32.
+            shift = scores.detach().amax(dim=1, keepdim=True)
+            logit_span = shift - scores.detach().amin(dim=1, keepdim=True)
+            if not (logit_span < _PREFIX_SCAN_MAX_LOGIT_SPAN).all():
+                return None
+            weights = (scores - shift).exp()
+            maxima = scores.cummax(dim=1).values.index_select(1, unique_ends)
+            scale = (shift - maxima).exp()
+            norm = weights.cumsum(dim=1).index_select(1, unique_ends) * scale
+            weighted_vals = _PrefixValues.apply(
+                weights,
+                self.values[source].contiguous(),
+                ends_map,
+                unique_ends.numel(),
+                group_size,
+            )
+            weighted_vals = weighted_vals * scale.unsqueeze(-1)
+            if not torch.equal(unique_ends, end):
+                maxima, norm, weighted_vals = (
+                    tensor.index_select(1, inverse)
+                    for tensor in (maxima, norm, weighted_vals)
+                )
+            pieces.append(
+                tuple(
+                    tensor.transpose(0, 1).reshape(
+                        rows.numel(), layers, heads, slots, *tensor.shape[2:]
+                    )
+                    for tensor in (maxima, norm, weighted_vals)
+                )
+            )
+            order.append(rows)
+        if len(order) == 1:
+            return SoftmaxState(*pieces[0])
+        restore = torch.cat(order).argsort()
+        return SoftmaxState(
+            *(torch.cat(parts).index_select(0, restore) for parts in zip(*pieces))
+        )
+
+    def _general_read(self) -> SoftmaxState:
         batch, layers, heads, slots, head_dim = self.global_queries.shape
         accumulator_dtype = (
             torch.float64
@@ -369,7 +580,7 @@ class TargetContext:
         state_weighted_values = self.global_queries.new_empty(
             (batch, layers, heads, slots, head_dim), dtype=accumulator_dtype
         )
-        for source_index, rows in self._source_rows():
+        for source_index, rows in self._cached_rows:
             for row_chunk in rows.split(_ANCHOR_CHUNK_SIZE):
                 group_keys, group_values = self._source_kv(
                     source_index=source_index, count=row_chunk.numel()
@@ -448,14 +659,14 @@ class TargetContext:
             raise ValueError("draft-block attention mask has an invalid shape")
 
         output = torch.empty_like(query)
-        for source_index, rows in self._source_rows():
+        for source_index, rows in self._cached_rows:
             group_query = query.index_select(0, rows)
             group_prefix_mask = self.prefix_mask.index_select(0, rows)
             lengths = group_prefix_mask.sum(dim=-1, dtype=torch.long)
             group_global_query = self.global_queries.index_select(0, rows)[
                 :, layer_index
             ]
-            group_global_values = self.memory.output().index_select(0, rows)[
+            group_global_values = self._memory_output.index_select(0, rows)[
                 :, layer_index
             ]
             global_output, global_lse = _grouped_attention_single_layer(

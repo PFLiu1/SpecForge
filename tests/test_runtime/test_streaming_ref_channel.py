@@ -1,6 +1,7 @@
 # coding=utf-8
 """Tests for StreamingRefChannel: the cross-process online ref stream."""
 
+import errno
 import io
 import json
 import os
@@ -219,6 +220,117 @@ class TestStreamingRefChannel(unittest.TestCase):
         rest = r.poll()
         self.assertEqual(len(rest), 3)
 
+    def test_bounded_poll_reads_linear_bytes_across_batches(self):
+        refs = [_ref(f"s{i:04d}") for i in range(256)]
+        for ref in refs:
+            ref.metadata["pad"] = "x" * 1800
+        StreamingRefChannel(self.path).publish_batch(refs)
+        with open(self.path, "rb") as stream:
+            data = stream.read()
+        logical_total = 0
+        physical_total = 0
+        cluster_blksize = 2 * 1024 * 1024
+
+        class CountingRawFile(io.FileIO):
+            def readinto(self, buffer):
+                nonlocal physical_total
+                count = super().readinto(buffer)
+                if count:
+                    physical_total += count
+                return count
+
+        class CountingBufferedReader(io.BufferedReader):
+            def read(self, size=-1):
+                nonlocal logical_total
+                chunk = super().read(size)
+                logical_total += len(chunk)
+                return chunk
+
+            def readline(self, size=-1):
+                nonlocal logical_total
+                line = super().readline(size)
+                logical_total += len(line)
+                return line
+
+        def open_on_cluster_fs(path, mode="rb", buffering=-1):
+            raw = CountingRawFile(path, mode)
+            buffer_size = cluster_blksize if buffering < 0 else buffering
+            return CountingBufferedReader(raw, buffer_size=buffer_size)
+
+        reader = StreamingRefChannel(self.path)
+        with mock.patch(
+            "specforge.runtime.data_plane.streaming_ref_channel.open",
+            side_effect=open_on_cluster_fs,
+        ):
+            for start in range(0, len(refs), 4):
+                self.assertEqual(reader.poll(max_n=4), refs[start : start + 4])
+            self.assertEqual(reader.poll(max_n=4), [])
+        self.assertEqual(reader._read_offset, len(data))
+        # A complete line can be read once as lookahead and once as a result.
+        self.assertGreaterEqual(logical_total, len(data))
+        self.assertLessEqual(logical_total, 2 * len(data))
+        # Physical FileIO reads must stay linear even on multi-MiB st_blksize mounts
+        # (unbounded 2 MiB BufferedReader readahead would read ~64 * len(data) here).
+        self.assertGreaterEqual(physical_total, len(data))
+        self.assertLessEqual(physical_total, 3 * len(data))
+
+    def test_bounded_poll_skips_blanks_without_consuming_lookahead(self):
+        def record(name):
+            return json.dumps(ref_to_dict(_ref(name))).encode() + b"\r\n"
+
+        first = b"\n \t\r\n" + record("a")
+        data = first + b"\n" + record("b") + b" \n"
+        with open(self.path, "wb") as stream:
+            stream.write(data)
+        reader = StreamingRefChannel(self.path)
+        for limit in (0, -1):
+            self.assertEqual(reader.poll(max_n=limit), [])
+            self.assertEqual(reader._read_offset, 0)
+        self.assertEqual(reader.poll(max_n=1), [_ref("a")])
+        self.assertEqual(reader._read_offset, len(first))
+        self.assertEqual(reader.poll(max_n=1), [_ref("b")])
+        self.assertEqual(reader._read_offset, len(data) - 2)
+        self.assertEqual(reader.poll(max_n=1), [])
+        self.assertEqual(reader._read_offset, len(data))
+
+    def test_bounded_poll_checks_partial_tail_only_after_last_complete_line(self):
+        for tail, error in (
+            (b"{", "incomplete trailing record"),
+            (b"\xe4", "incomplete UTF-8"),
+        ):
+            with self.subTest(tail=tail):
+                path = self.path + tail.hex()
+                producer = StreamingRefChannel(path)
+                producer.publish_batch([_ref("a"), _ref("b")])
+                end = os.path.getsize(path)
+                with open(path, "ab") as stream:
+                    stream.write(tail)
+                reader = StreamingRefChannel(path)
+                self.assertEqual(reader.poll(max_n=2), [_ref("a"), _ref("b")])
+                self.assertEqual(reader._read_offset, end)
+                producer.close()
+                reader = StreamingRefChannel(path)
+                with self.assertRaisesRegex(ValueError, error):
+                    reader.poll(max_n=2)
+                self.assertEqual(reader._read_offset, 0)
+                self.assertEqual(reader.poll(max_n=1), [_ref("a")])
+                boundary = reader._read_offset
+                with self.assertRaisesRegex(ValueError, error):
+                    reader.poll(max_n=1)
+                self.assertEqual(reader._read_offset, boundary)
+
+    def test_bounded_poll_retries_invalid_first_record(self):
+        StreamingRefChannel(self.path).publish(_ref("ok"))
+        reader = StreamingRefChannel(self.path)
+        with open(self.path, "rb") as stream:
+            valid = stream.read()
+        with mock.patch(
+            "specforge.runtime.data_plane.streaming_ref_channel.open",
+            side_effect=[io.BytesIO(b"bad\n"), io.BytesIO(valid)],
+        ):
+            self.assertEqual(reader.poll(max_n=1), [_ref("ok")])
+        self.assertEqual(reader._read_offset, len(valid))
+
     def test_poll_rereads_transient_invalid_snapshot_without_losing_prefix(self):
         producer = StreamingRefChannel(self.path)
         producer.publish_batch([_ref("s0"), _ref("s1")])
@@ -327,20 +439,23 @@ class TestStreamingRefChannel(unittest.TestCase):
             complete = stream.read()
 
         class AppendingStream(io.BytesIO):
-            def read(self, size=-1):
-                position = self.tell()
-                self.seek(0, os.SEEK_END)
-                self.write(b"invalid\n")
-                self.seek(position)
-                return super().read(size)
+            def seek(self, offset, whence=os.SEEK_SET):
+                position = super().seek(offset, whence)
+                if whence == os.SEEK_END:
+                    self.write(b"invalid\n")
+                return position
 
-        reader = StreamingRefChannel(self.path)
-        with mock.patch(
-            "specforge.runtime.data_plane.streaming_ref_channel.open",
-            return_value=AppendingStream(complete),
-        ):
-            self.assertEqual([ref.sample_id for ref in reader.poll()], ["s0"])
-        self.assertEqual(reader._read_offset, len(complete))
+        for limit in (None, 2):
+            reader = StreamingRefChannel(self.path)
+            with (
+                self.subTest(limit=limit),
+                mock.patch(
+                    "specforge.runtime.data_plane.streaming_ref_channel.open",
+                    return_value=AppendingStream(complete),
+                ),
+            ):
+                self.assertEqual(reader.poll(max_n=limit), [_ref("s0")])
+                self.assertEqual(reader._read_offset, len(complete))
 
     def test_poll_rereads_uncommitted_partial_record(self):
         producer = StreamingRefChannel(self.path)
@@ -655,6 +770,241 @@ class TestStreamingRefChannel(unittest.TestCase):
         self.assertEqual(producer.consumed_remote(), 0)
         self.assertEqual(queue.in_flight_ids(), [])
         self.assertEqual([ref.sample_id for ref in queue.get(1)], ["s0"])
+
+    def test_write_sidecar_uses_unique_temp_filenames_for_same_pid(self):
+        channel = StreamingRefChannel(self.path)
+        sources = []
+        real_replace = os.replace
+
+        def record_replace(src, dst):
+            sources.append(src)
+            return real_replace(src, dst)
+
+        with mock.patch(
+            "specforge.runtime.data_plane.streaming_ref_channel.os.replace",
+            side_effect=record_replace,
+        ):
+            channel.mark_consumer_failed("rank 1 failed")
+            channel.mark_consumer_failed("rank 2 failed")
+
+        self.assertEqual(len(sources), 2)
+        self.assertNotEqual(sources[0], sources[1])
+
+    def test_closed_channel_rejects_trailing_incomplete_record(self):
+        for case, payload in (
+            ("mid_utf8", "样本".encode("utf-8")[:2]),
+            ("partial_jsonl", b'{"sample_id": "s0"'),
+        ):
+            with self.subTest(case=case):
+                path = os.path.join(self.dir, f"truncated-{case}.jsonl")
+                producer = StreamingRefChannel(path)
+                with open(path, "wb") as stream:
+                    stream.write(payload)
+                producer.close()
+                queue = StreamingRefQueue(StreamingRefChannel(path), poll_s=0.0)
+                with self.assertRaises(ValueError):
+                    queue.get(1)
+
+    def test_failed_sidecar_write_unlinks_temp_file(self):
+        channel = StreamingRefChannel(self.path)
+        with (
+            mock.patch(
+                "specforge.runtime.data_plane.streaming_ref_channel.os.replace",
+                side_effect=OSError("disk full"),
+            ),
+            self.assertRaisesRegex(OSError, "disk full"),
+        ):
+            channel.mark_consumer_failed("boom")
+        self.assertEqual(os.listdir(self.dir), [])
+
+        with (
+            mock.patch(
+                "specforge.runtime.data_plane.streaming_ref_channel.os.replace",
+                side_effect=OSError("consumed disk full"),
+            ),
+            self.assertRaisesRegex(OSError, "consumed disk full"),
+        ):
+            channel.mark_consumed(1)
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_store_consumed_fsyncs_before_atomic_replace(self):
+        writer = StreamingRefChannel(self.path)
+        reader = StreamingRefChannel(self.path)
+        events = []
+        real_fsync = os.fsync
+        real_replace = os.replace
+
+        def record_fsync(fd):
+            events.append(("fsync", reader.consumed_state_remote()))
+            return real_fsync(fd)
+
+        def record_replace(src, dst):
+            events.append(("replace", os.path.basename(dst)))
+            return real_replace(src, dst)
+
+        with (
+            mock.patch(
+                "specforge.runtime.data_plane.streaming_ref_channel.os.fsync",
+                side_effect=record_fsync,
+            ),
+            mock.patch(
+                "specforge.runtime.data_plane.streaming_ref_channel.os.replace",
+                side_effect=record_replace,
+            ),
+        ):
+            writer.mark_consumed(3, num_bytes=96)
+
+        self.assertEqual(
+            events,
+            [
+                ("fsync", (0, None)),
+                ("replace", os.path.basename(self.path) + ".consumed_count"),
+            ],
+        )
+        self.assertEqual(reader.consumed_state_remote(), (3, 96))
+
+    def test_consumed_state_remote_retries_transient_nfs_reads(self):
+        writer = StreamingRefChannel(self.path)
+        reader = StreamingRefChannel(self.path)
+        sidecar = self.path + ".consumed_count"
+
+        with mock.patch(
+            "specforge.runtime.data_plane.streaming_ref_channel.time.sleep"
+        ) as sleep:
+            self.assertEqual(reader.consumed_state_remote(), (0, None))
+            self.assertEqual(sleep.call_count, 0)
+
+        writer.mark_consumed(336, num_bytes=1048576)
+        self.assertEqual(reader.consumed_state_remote(), (336, 1048576))
+        valid_payload = '{"count": 336, "bytes": 1048576}'
+
+        stale_stream = mock.MagicMock()
+        stale_stream.__enter__.return_value.read.side_effect = OSError(
+            errno.ESTALE, "Stale file handle"
+        )
+
+        cases = (
+            (
+                "post_init_enoent",
+                [
+                    FileNotFoundError(errno.ENOENT, "missing", sidecar),
+                    io.StringIO(valid_payload),
+                ],
+                [0.02],
+            ),
+            (
+                "partial_json",
+                [
+                    io.StringIO(""),
+                    io.StringIO('{"count": 33'),
+                    io.StringIO(valid_payload),
+                ],
+                [0.02, 0.04],
+            ),
+            (
+                "estale_immediate_then_backoff",
+                [
+                    OSError(errno.ESTALE, "Stale file handle", sidecar),
+                    stale_stream,
+                    io.StringIO(valid_payload),
+                ],
+                [0.04],
+            ),
+        )
+        for name, effects, expected_sleeps in cases:
+            with (
+                self.subTest(case=name),
+                mock.patch(
+                    "specforge.runtime.data_plane.streaming_ref_channel.open",
+                    side_effect=effects,
+                ),
+                mock.patch(
+                    "specforge.runtime.data_plane.streaming_ref_channel.time.sleep"
+                ) as sleep,
+            ):
+                self.assertEqual(reader.consumed_state_remote(), (336, 1048576))
+                self.assertEqual(
+                    [round(call.args[0], 4) for call in sleep.call_args_list],
+                    expected_sleeps,
+                )
+
+    def test_consumed_state_remote_raises_on_exhausted_retries_or_invalid_state(self):
+        writer = StreamingRefChannel(self.path)
+        reader = StreamingRefChannel(self.path)
+        sidecar = self.path + ".consumed_count"
+        writer.mark_consumed(10, num_bytes=40)
+        self.assertEqual(reader.consumed_state_remote(), (10, 40))
+
+        with (
+            mock.patch(
+                "specforge.runtime.data_plane.streaming_ref_channel.open",
+                side_effect=FileNotFoundError(errno.ENOENT, "missing", sidecar),
+            ),
+            mock.patch(
+                "specforge.runtime.data_plane.streaming_ref_channel.time.sleep"
+            ) as sleep,
+            self.assertRaises(FileNotFoundError),
+        ):
+            reader.consumed_state_remote()
+        self.assertEqual(
+            [round(call.args[0], 4) for call in sleep.call_args_list],
+            [0.02, 0.04, 0.06],
+        )
+
+        with (
+            mock.patch(
+                "specforge.runtime.data_plane.streaming_ref_channel.open",
+                side_effect=OSError(errno.ESTALE, "stale", sidecar),
+            ),
+            mock.patch(
+                "specforge.runtime.data_plane.streaming_ref_channel.time.sleep"
+            ) as sleep,
+            self.assertRaises(OSError) as caught,
+        ):
+            reader.consumed_state_remote()
+        self.assertEqual(caught.exception.errno, errno.ESTALE)
+        self.assertEqual(
+            [round(call.args[0], 4) for call in sleep.call_args_list],
+            [0.04, 0.06],
+        )
+
+        with (
+            mock.patch(
+                "specforge.runtime.data_plane.streaming_ref_channel.open",
+                side_effect=PermissionError(errno.EACCES, "denied", sidecar),
+            ),
+            mock.patch(
+                "specforge.runtime.data_plane.streaming_ref_channel.time.sleep"
+            ) as sleep,
+            self.assertRaises(PermissionError),
+        ):
+            reader.consumed_state_remote()
+        self.assertEqual(sleep.call_count, 0)
+
+        bad_payloads = (
+            '"bad"',
+            "true",
+            "[1]",
+            "-1",
+            '{"count": -1, "bytes": 0}',
+            '{"count": 1, "bytes": -1}',
+            '{"count": true, "bytes": 0}',
+            '{"count": 1}',
+        )
+        for payload in bad_payloads:
+            fresh_reader = StreamingRefChannel(self.path)
+            with open(sidecar, "w", encoding="utf-8") as stream:
+                stream.write(payload)
+            with (
+                self.subTest(payload=payload),
+                mock.patch(
+                    "specforge.runtime.data_plane.streaming_ref_channel.time.sleep"
+                ) as sleep,
+                self.assertRaisesRegex(ValueError, "invalid consumed payload"),
+            ):
+                fresh_reader.consumed_state_remote()
+            self.assertEqual(sleep.call_count, 0)
+            self.assertFalse(fresh_reader._seen_consumed)
 
 
 if __name__ == "__main__":

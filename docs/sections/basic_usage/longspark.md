@@ -14,7 +14,7 @@ for the design discussion.
 Current scope:
 
 - Target: Qwen3-8B (BF16, frozen).
-- Features: online capture only, via the patched SGLang server with TP1/PP1.
+- Features: online capture only, via the SGLang capture plugin with TP1/PP1.
   Offline feature files are not supported.
 - Inference serving, other model sizes and ablations are out of scope.
 
@@ -30,20 +30,20 @@ format.
 
 In addition to hidden states, LongSpark needs the post-RoPE target keys and
 values of the selected layers. Hidden-only feature caches from EAGLE3, DFlash or
-DSpark cannot be reused. Apply the versioned capture patch and start eight TP1
-servers with the `longspark` capture method. Set the Mooncake environment
+DSpark cannot be reused. Install the [capture plugin](../../../plugins/sglang-spec-capture/README.md)
+and start eight TP1 servers with DSPARK hidden-state capture. Set the Mooncake environment
 variables and start Mooncake as described in the
 [disaggregated training guide](disaggregated_training.md) before starting these
-services and the trainer. The optional capture plugin does not export target
-K/V yet; use the patch backend.
+services and the trainer. The trainer requests both K/V artifacts explicitly.
 
 The example below runs one capture service and one trainer rank per GPU. This
-placement was validated on eight 144-GB NVIDIA L20X GPUs; the static memory
+placement assumes eight 144-GB NVIDIA L20X GPUs; the static memory
 fraction leaves GPU memory for the trainer. For other hardware, choose the
 service placement and memory fraction to fit both processes.
 
 ```bash
-bash scripts/apply_sglang_spec_capture_patch.sh
+pip install ./plugins/sglang-spec-capture
+export SPECFORGE_SPEC_CAPTURE=1
 
 # 32 GiB per service, 256 GiB total host feature-store capacity.
 export MOONCAKE_GLOBAL_SEGMENT_SIZE=$((32 * 1024 * 1024 * 1024))
@@ -62,9 +62,9 @@ for gpu in {0..7}; do
     --chunked-prefill-size -1 \
     --disable-cuda-graph \
     --disable-radix-cache \
-    --enable-spec-capture \
-    --spec-capture-method longspark \
-    --spec-capture-aux-layer-ids 0 9 18 26 35 \
+    --enable-return-aux-hidden-states --return-hidden-states-mode full \
+    --speculative-algorithm DSPARK \
+    --return-aux-hidden-state-layer-ids 0 9 18 26 35 \
     > "outputs/qwen3-8b-longspark/capture/gpu${gpu}.log" 2>&1 &
 done
 ```
@@ -89,7 +89,7 @@ travel through the existing Mooncake data plane.
 ## Training
 
 ```bash
-FSDP_SHARDING=NO_SHARD specforge train \
+specforge train \
   --config examples/configs/online/disaggregated/external/qwen3-8b-longspark-disaggregated.yaml
 ```
 
@@ -106,11 +106,11 @@ Key recipe settings:
 | --- | --- |
 | Optimizer | AdamW with FP32 master weights, lr `6e-4`, betas `(0.9, 0.999)`, no weight decay |
 | Schedule | 10 epochs, 4% warmup, cosine decay, gradient clipping at 1.0 |
-| Anchors | Up to 512 distinct anchors per sequence (`training.num_anchors`) |
-| Loss | `0.1 * CE + 0.9 * L1(teacher probs, draft probs)` over the full vocabulary (`training.dspark_ce_loss_alpha`, `training.dspark_l1_loss_alpha`) |
-| Position weights | `exp(-k / 4)` for block position `k` (`training.loss_decay_gamma`; unset means uniform) |
+| Anchors | Up to 512 distinct anchors per sequence (`training.objective_options.num_anchors`) |
+| Loss | `0.1 * CE + 0.9 * L1(teacher probs, draft probs)` over the full vocabulary (`training.loss.terms.token.options.ce_weight`, `training.loss.terms.token.options.l1_weight`) |
+| Position weights | `exp(-k / 4)` for block position `k` (`training.weighting.gamma`; omit the weighting section for uniform weights) |
 
-Model geometry is set in `configs/qwen3-8b-longspark.json`: `block_size` (7),
+Model geometry is set in `specforge/config/draft/presets/qwen3-8b-longspark.yaml`: `block_size` (7),
 `global_memory_slots` (16), `recent_kv_window` (256) and `target_layer_ids`.
 
 The loss is normalized across data-parallel ranks for each micro-batch and then
@@ -129,4 +129,4 @@ python -m unittest tests.test_algorithms.test_longspark \
 
 The tests cover registration, capture layout and buffer lifetime, anchor and
 label offsets, the loss and its per-position gradient weights, weight loading
-and export, and the resume contract. They run on CPU.
+and export, and the resume contract. Three additional parity tests require CUDA and Triton.

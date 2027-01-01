@@ -6,17 +6,19 @@ import unittest
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
-from specforge.algorithms.builtin import builtin_algorithm_registry
 from specforge.config import Config
+from specforge.modeling.draft.models.vocabulary import DraftVocabulary
 from specforge.training.assembly import (
     _ensure_offline_vocab_mapping,
     _install_dataset_vocab_mapping,
     _prompt_cache_key,
 )
 from specforge.training.vocab_mapping import count_effective_feature_tokens
+from tests.test_algorithms.fixtures import builtin_algorithm_registry
 
 ALGORITHM = builtin_algorithm_registry().resolve("eagle3")
 
@@ -24,15 +26,9 @@ ALGORITHM = builtin_algorithm_registry().resolve("eagle3")
 class _DraftWithMapping(torch.nn.Module):
     def __init__(self, target_vocab_size=8, draft_vocab_size=4):
         super().__init__()
-        self.register_buffer("t2d", torch.zeros(target_vocab_size, dtype=torch.bool))
-        self.register_buffer("d2t", torch.zeros(draft_vocab_size, dtype=torch.long))
-        self.vocab_mapping_loaded = False
-
-    def load_vocab_mapping(self, path):
-        mapping = torch.load(path, weights_only=True)
-        self.t2d.copy_(mapping["t2d"])
-        self.d2t.copy_(mapping["d2t"])
-        self.vocab_mapping_loaded = True
+        self.vocabulary = DraftVocabulary(
+            vocab_size=target_vocab_size, draft_vocab_size=draft_vocab_size
+        )
 
 
 class OfflineVocabMappingTest(unittest.TestCase):
@@ -40,6 +36,7 @@ class OfflineVocabMappingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             cfg = Config.model_validate(
                 {
+                    "draft": "specforge/config/draft/presets/qwen3-8b-eagle3.yaml",
                     "model": {
                         "target_model_path": "target/model",
                         "target_backend": "sglang",
@@ -143,6 +140,7 @@ class OfflineVocabMappingTest(unittest.TestCase):
             )
             cfg = Config.model_validate(
                 {
+                    "draft": "specforge/config/draft/presets/qwen3-8b-eagle3.yaml",
                     "model": {
                         "target_model_path": "target/model",
                     },
@@ -161,7 +159,7 @@ class OfflineVocabMappingTest(unittest.TestCase):
             _ensure_offline_vocab_mapping(cfg, first, ALGORITHM)
             cached = list((root / "cache" / "vocab_mapping").glob("*.pt"))
             self.assertEqual(len(cached), 1)
-            self.assertTrue(first_draft.vocab_mapping_loaded)
+            self.assertTrue(first_draft.vocabulary.ready)
 
             second_draft = _DraftWithMapping()
             second = SimpleNamespace(
@@ -171,9 +169,56 @@ class OfflineVocabMappingTest(unittest.TestCase):
             )
             _ensure_offline_vocab_mapping(cfg, second, ALGORITHM)
 
-        self.assertTrue(second_draft.vocab_mapping_loaded)
-        self.assertTrue(torch.equal(first_draft.t2d, second_draft.t2d))
-        self.assertTrue(torch.equal(first_draft.d2t, second_draft.d2t))
+        self.assertTrue(second_draft.vocabulary.ready)
+        self.assertTrue(
+            torch.equal(first_draft.vocabulary.t2d, second_draft.vocabulary.t2d)
+        )
+        self.assertTrue(
+            torch.equal(first_draft.vocabulary.d2t, second_draft.vocabulary.d2t)
+        )
+
+    def test_install_dataset_vocab_mapping_cleans_temp_file_on_save_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = Config.model_validate(
+                {
+                    "draft": "specforge/config/draft/presets/qwen3-8b-eagle3.yaml",
+                    "model": {"target_model_path": "target/model"},
+                    "data": {
+                        "hidden_states_path": directory,
+                        "cache_dir": directory,
+                    },
+                }
+            )
+            bundle = SimpleNamespace(
+                draft_model=_DraftWithMapping(target_vocab_size=8, draft_vocab_size=4),
+                target_vocab_size=8,
+                draft_vocab_size=4,
+            )
+            written_tmp = []
+
+            def partial_save(_obj, path):
+                tmp_file = Path(path)
+                tmp_file.write_bytes(b"partial")
+                written_tmp.append(tmp_file)
+                raise OSError("disk full")
+
+            with (
+                mock.patch(
+                    "specforge.data.preprocessing.torch.save",
+                    side_effect=partial_save,
+                ),
+                self.assertRaisesRegex(OSError, "disk full"),
+            ):
+                _install_dataset_vocab_mapping(
+                    cfg,
+                    bundle,
+                    counts=Counter({1: 5, 2: 4, 3: 3}),
+                    dataset_identity="save-failure-test",
+                )
+            self.assertEqual(len(written_tmp), 1)
+            self.assertFalse(written_tmp[0].exists())
+            mapping_dir = Path(directory) / "vocab_mapping"
+            self.assertEqual(list(mapping_dir.glob("*")), [])
 
 
 if __name__ == "__main__":
