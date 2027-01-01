@@ -60,7 +60,8 @@ def features(length):
 
 RECIPE = (
     Path(__file__).resolve().parents[2]
-    / "examples/configs/online/disaggregated/external/qwen3-8b-longspark-disaggregated.yaml"
+    / "examples/configs/online/disaggregated/external"
+    / "qwen3-8b-longspark-disaggregated.yaml"
 )
 
 
@@ -407,3 +408,219 @@ class TestLongSpark(unittest.TestCase):
             result = model(features(16), step=0, total_steps=1)
         reduce.assert_not_called()
         self.assertTrue(torch.isfinite(result.loss))
+
+    def test_checkpointed_loss_reduces_partial_final_chunk(self):
+        torch.manual_seed(3)
+        model = tiny_model()
+        states = torch.randn(131, 7, 16, requires_grad=True)
+        teacher = torch.randn_like(states)
+        previous = torch.randint(0, 48, (131, 7))
+        labels = torch.randint(0, 48, (131, 7))
+        actual = model.chunked_loss(states, previous, teacher, labels)
+        logits = model.draft_model.project_logits(
+            states,
+            target_final_norm=model.final_norm,
+            target_lm_head=model.lm_head,
+            previous_token_ids=previous,
+        )
+        expected = objective(
+            logits,
+            model.lm_head(teacher),
+            labels,
+            ce_weight=model.ce_weight,
+            l1_weight=model.l1_weight,
+            gamma=model.gamma,
+        )
+        torch.testing.assert_close(actual, expected)
+        inputs = (states, model.draft_model.markov_head.markov_w2.weight)
+        torch.testing.assert_close(
+            torch.autograd.grad(actual[0] / actual[1], inputs),
+            torch.autograd.grad(expected[0] / expected[1], inputs),
+        )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_cuda_global_prefix_scan_matches_general_read(self):
+        from specforge.modeling.draft.longspark_context import (
+            GlobalMemory,
+            TargetContext,
+        )
+
+        device = torch.device("cuda")
+        torch.manual_seed(0)
+        sources, layers, kv_heads, q_heads, length, dim, slots = (
+            2,
+            2,
+            2,
+            4,
+            140,
+            128,
+            16,
+        )
+        keys = torch.randn(sources, layers, kv_heads, length, dim, device=device)
+        values = torch.randn(sources, layers, kv_heads, length, dim, device=device)
+        lengths = torch.tensor([1, 33, 137, 33, 64, 140], device=device)
+        source_indices = torch.tensor([0, 1, 0, 1, 0, 1], device=device)
+        prefix_mask = torch.arange(length, device=device)[None, :] < lengths[:, None]
+        upstream = torch.randn(
+            lengths.numel(), layers, q_heads, slots, dim, device=device
+        )
+
+        gm_opt = GlobalMemory(
+            num_layers=layers, num_heads=q_heads, num_slots=slots, head_dim=dim
+        ).to(device)
+        gm_ref = GlobalMemory(
+            num_layers=layers, num_heads=q_heads, num_slots=slots, head_dim=dim
+        ).to(device)
+        gm_ref.load_state_dict(gm_opt.state_dict())
+
+        ctx_opt = TargetContext(
+            global_memory=gm_opt,
+            keys=keys,
+            values=values,
+            prefix_mask=prefix_mask,
+            source_indices=source_indices,
+            window=32,
+        )
+        out_opt = ctx_opt.memory.output()
+        (out_opt * upstream).sum().backward()
+
+        ctx_ref = TargetContext.__new__(TargetContext)
+        ctx_ref.global_memory = gm_ref
+        ctx_ref.keys = keys
+        ctx_ref.values = values
+        ctx_ref.prefix_mask = prefix_mask
+        ctx_ref.window = 32
+        ctx_ref.source_indices = source_indices
+        ctx_ref._cached_rows = ctx_opt._cached_rows
+        ctx_ref.global_queries = gm_ref.expand(
+            lengths.numel(), device=device, dtype=keys.dtype
+        )
+        out_ref = ctx_ref._general_read().output()
+        (out_ref * upstream).sum().backward()
+
+        torch.testing.assert_close(out_opt, out_ref, atol=2e-5, rtol=1e-4)
+        torch.testing.assert_close(
+            gm_opt.queries.grad, gm_ref.queries.grad, atol=5e-5, rtol=1e-4
+        )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_cuda_tiled_recent_window_matches_dense_reference(self):
+        from specforge.modeling.draft.longspark_context import (
+            _grouped_attention_single_layer,
+        )
+        from specforge.modeling.draft.longspark_kernels import recent_window_attention
+
+        device = torch.device("cuda")
+        torch.manual_seed(1)
+        anchors, q_heads, kv_heads, rows, dim, length, window = 6, 8, 2, 7, 128, 96, 32
+        query = torch.randn(
+            anchors, q_heads, rows, dim, device=device, dtype=torch.bfloat16
+        )
+        query_ref = query.clone().detach().requires_grad_(True)
+        query_opt = query.clone().detach().requires_grad_(True)
+        keys = torch.randn(
+            2, kv_heads, length, dim, device=device, dtype=torch.bfloat16
+        )
+        values = torch.randn(
+            2, kv_heads, length, dim, device=device, dtype=torch.bfloat16
+        )
+        source_indices = torch.tensor([0, 1, 0, 1, 0, 1], device=device)
+        prefix_lengths = torch.tensor([1, 17, 32, 33, 64, 96], device=device)
+
+        out_opt, lse_opt = recent_window_attention(
+            query=query_opt,
+            keys=keys,
+            values=values,
+            source_indices=source_indices,
+            prefix_lengths=prefix_lengths,
+            window=window,
+            scale=dim**-0.5,
+        )
+        pos = torch.arange(length, device=device)[None, :]
+        win_mask = (pos < prefix_lengths[:, None]) & (
+            pos >= (prefix_lengths - window).clamp_min(0)[:, None]
+        )
+        out_ref, lse_ref = _grouped_attention_single_layer(
+            query=query_ref,
+            keys=keys[source_indices],
+            values=values[source_indices],
+            attention_mask=win_mask[:, None, :].expand(-1, rows, -1),
+        ).normalized()
+
+        grad_out = torch.randn_like(out_opt)
+        grad_lse = torch.randn_like(lse_opt)
+        ((out_opt * grad_out).sum() + (lse_opt * grad_lse).sum()).backward()
+        ((out_ref * grad_out).sum() + (lse_ref * grad_lse).sum()).backward()
+
+        torch.testing.assert_close(out_opt, out_ref, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(lse_opt, lse_ref, atol=2e-2, rtol=2e-2)
+        cos = torch.nn.functional.cosine_similarity(
+            query_opt.grad.float().flatten(),
+            query_ref.grad.float().flatten(),
+            dim=0,
+        )
+        self.assertGreater(cos.item(), 0.999)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_cuda_chunked_fused_ce_l1_matches_eager_objective(self):
+        from specforge.algorithms.longspark.model import objective
+
+        device = torch.device("cuda")
+        torch.manual_seed(2)
+        model_opt = tiny_model().to(device=device, dtype=torch.bfloat16)
+        model_ref = tiny_model().to(device=device, dtype=torch.bfloat16)
+        model_ref.load_state_dict(model_opt.state_dict())
+        anchors = 10
+        block_size = model_opt.draft_model.config.block_size
+        hidden = model_opt.draft_model.config.hidden_size
+        vocab = model_opt.draft_model.config.vocab_size
+
+        states = torch.randn(
+            anchors, block_size, hidden, device=device, dtype=torch.bfloat16
+        )
+        states_opt = states.clone().detach().requires_grad_(True)
+        states_ref = states.clone().detach().requires_grad_(True)
+        teacher_hidden = torch.randn(
+            anchors, block_size, hidden, device=device, dtype=torch.bfloat16
+        )
+        previous = torch.randint(0, vocab, (anchors, block_size), device=device)
+        labels = torch.randint(0, vocab, (anchors, block_size), device=device)
+
+        num_opt, den_opt, ratios_opt = model_opt.chunked_loss(
+            states_opt, previous, teacher_hidden, labels
+        )
+        (num_opt / den_opt).backward()
+
+        draft_logits = model_ref.draft_model.project_logits(
+            states_ref,
+            target_final_norm=model_ref.final_norm,
+            target_lm_head=model_ref.lm_head,
+            previous_token_ids=previous,
+        )
+        teacher_logits = torch.nn.functional.linear(
+            teacher_hidden, model_ref.lm_head.weight
+        ).float()
+        num_ref, den_ref, ratios_ref = objective(
+            draft_logits,
+            teacher_logits,
+            labels,
+            ce_weight=0.1,
+            l1_weight=0.9,
+            gamma=4.0,
+        )
+        (num_ref / den_ref).backward()
+
+        torch.testing.assert_close(num_opt, num_ref, atol=1e-3, rtol=1e-4)
+        torch.testing.assert_close(den_opt, den_ref)
+        torch.testing.assert_close(
+            ratios_opt["hard_ce"][0], ratios_ref["hard_ce"][0], atol=1e-3, rtol=1e-4
+        )
+        torch.testing.assert_close(
+            ratios_opt["probability_l1"][0],
+            ratios_ref["probability_l1"][0],
+            atol=1e-3,
+            rtol=1e-4,
+        )
+        torch.testing.assert_close(
+            states_opt.grad, states_ref.grad, atol=1e-3, rtol=1e-2
+        )

@@ -16,7 +16,7 @@ data:
   build_dataset_num_proc: 16
   cache_dir: cache/longspark-8b
 training:
-  draft_gradient_checkpointing: true
+  draft_gradient_checkpointing: false
   fsdp_sharding: NO_SHARD
   num_epochs: 10
   batch_size: 1

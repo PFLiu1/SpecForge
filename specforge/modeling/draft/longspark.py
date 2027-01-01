@@ -243,12 +243,17 @@ class LongSparkDraftModel(PreTrainedModel):
             anchor_positions[:, None]
             + torch.arange(self.block_size, device=keys.device)[None, :]
         )
+        # All draft layers use the same positions, head dimension and RoPE base.
+        rotary_embeddings = self.layers[0].self_attn._rotary_embeddings(
+            positions, dtype=torch.float32
+        )
         for index, layer in enumerate(self.layers):
 
             def apply_layer(hidden, decoder=layer, layer_index=index):
                 return decoder(
                     hidden,
                     position_ids=positions,
+                    rotary_embeddings=rotary_embeddings,
                     context=context,
                     layer_index=layer_index,
                 )

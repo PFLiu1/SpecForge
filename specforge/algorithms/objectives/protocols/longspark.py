@@ -20,7 +20,7 @@ from ..registry import TrainingRequirements, register_protocol
         capture_method="dspark",
         attention_backends=frozenset({"sdpa", "eager"}),
         reduction="microbatch",
-        dataloader_workers=0,
+        dataloader_workers=8,
         loss_mask_filter=eligible,
         minimum_loss_tokens=7,
     ),

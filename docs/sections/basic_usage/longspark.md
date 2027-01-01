@@ -129,4 +129,4 @@ python -m unittest tests.test_algorithms.test_longspark \
 
 The tests cover registration, capture layout and buffer lifetime, anchor and
 label offsets, the loss and its per-position gradient weights, weight loading
-and export, and the resume contract. They run on CPU.
+and export, and the resume contract. Three additional parity tests require CUDA and Triton.
