@@ -22,9 +22,13 @@ from urllib.parse import urlsplit, urlunsplit
 
 from specforge.config import SGLANG_CAPTURE_CONTEXT_HEADROOM, Config, ModelConfig
 from specforge.config.schema import (
+    ARENA_PROTOCOLS,
+    MOONCAKE_PROTOCOLS,
     SGLANG_PASSTHROUGH_FIELDS,
     SGLANG_SECRET_FLAGS,
+    resolve_dispatch_watermarks,
     sglang_field_flag,
+    validate_arena_transport_env,
     validate_receive_buffers,
 )
 from specforge.runtime.data_plane.mooncake_rdma import (
@@ -195,8 +199,16 @@ class LaunchPlan:
     services: tuple[ServiceSpec, ...] = ()
     managed_root: Optional[str] = None
     managed_ports: tuple[int, ...] = ()
-    #: How managed capture servers implement spec capture (preflight checks it).
-    server_capture: Literal["patch", "plugin"] = "patch"
+    #: How managed capture servers implement spec capture (preflight checks it);
+    #: ``auto`` only while ``server_capture_error`` says why it is unresolved.
+    server_capture: Literal["auto", "plugin"] = "plugin"
+    #: True when ``auto`` was resolved by probing every capture server's
+    #: interpreter, which already covers the preflight's module check.
+    server_capture_detected: bool = False
+    #: Why ``auto`` could not be resolved on this host. Like
+    #: ``managed_rdma_error``, the plan still renders (without capture flags)
+    #: and the managed preflight raises it before anything starts.
+    server_capture_error: Optional[str] = None
     #: Host bytes the largest owned Mooncake client registers over RDMA, which
     #: RLIMIT_MEMLOCK must cover; None when the managed stack uses TCP or its
     #: RDMA devices are unresolved.
@@ -226,6 +238,8 @@ class LaunchPlan:
                     "managed_root": self.managed_root,
                     "managed_ports": list(self.managed_ports),
                     "server_capture": self.server_capture,
+                    "server_capture_detected": self.server_capture_detected,
+                    "server_capture_error": self.server_capture_error,
                     "managed_rdma_memlock_bytes": self.managed_rdma_memlock_bytes,
                     "managed_rdma_error": self.managed_rdma_error,
                     "shutdown_grace_s": self.shutdown_grace_s,
@@ -257,7 +271,7 @@ def _resolve_role(
         legacy_role = cfg.training.role
         if disaggregated and legacy_role in ("producer", "consumer"):
             requested = legacy_role
-        elif disaggregated and cfg.training.resume_from:
+        elif disaggregated and cfg.resume_path:
             requested = "consumer"
         else:
             requested = "both" if disaggregated else "all"
@@ -266,7 +280,7 @@ def _resolve_role(
         raise ValueError("disaggregated training does not support --role all")
     if not disaggregated and requested != "all":
         raise ValueError("--role producer/consumer/both requires disaggregated mode")
-    if requested == "both" and cfg.training.resume_from:
+    if requested == "both" and cfg.resume_path:
         raise ValueError(
             "--role both cannot resume a disaggregated producer; use --role consumer"
         )
@@ -398,19 +412,40 @@ def _disaggregated_env(
 
     if deployment.backend == "mooncake":
         protocol = values.get("MOONCAKE_PROTOCOL", "tcp")
-        validate_receive_buffers(deployment.receive_buffers, protocol)
-        if protocol == "nvlink" and cfg.runtime.resident_high_watermark_bytes is None:
+        if protocol not in MOONCAKE_PROTOCOLS:
             raise ValueError(
-                "MOONCAKE_PROTOCOL=nvlink keeps objects in capture-server HBM; set "
+                f"unsupported MOONCAKE_PROTOCOL {protocol!r}; "
+                f"expected one of {MOONCAKE_PROTOCOLS}"
+            )
+        sp_size = cfg.training.sp_ulysses_size * cfg.training.sp_ring_size
+        validate_receive_buffers(
+            values["DISAGG_RECEIVE_BUFFERS"], protocol, sp_size=sp_size
+        )
+        if protocol == "nvlink_intra" and (
+            cfg.mode != "online" or cfg.deployment.trainer.nnodes != 1
+        ):
+            raise ValueError(
+                "MOONCAKE_PROTOCOL=nvlink_intra requires online capture and "
+                "training on the same node (deployment.trainer.nnodes=1)"
+            )
+        if (
+            protocol in ARENA_PROTOCOLS
+            and cfg.runtime.resident_high_watermark_bytes is None
+        ):
+            raise ValueError(
+                f"MOONCAKE_PROTOCOL={protocol} keeps objects in capture-server HBM; set "
                 "runtime.resident_high_watermark_bytes at or below the servers' "
                 "summed SGLANG_SPEC_CAPTURE_ARENA_BYTES"
             )
         values.update(_mooncake_transport_env(protocol))
-        # Arena objects stay on the capture servers, so there are no store
-        # endpoints; currently only online NVLink capture uses the arena.
+        if protocol in ARENA_PROTOCOLS:
+            validate_arena_transport_env(
+                protocol, {**base_env, **values}, error_cls=ValueError
+            )
+        # Arena objects stay on the capture servers, with no store endpoints.
         required = (
             ()
-            if protocol == "nvlink"
+            if protocol in ARENA_PROTOCOLS
             else ("MOONCAKE_METADATA_SERVER", "MOONCAKE_MASTER_SERVER_ADDR")
         )
         missing = [
@@ -470,10 +505,12 @@ def _managed_mooncake_transport(
         protocol = "tcp"
     else:
         protocol = "rdma"
-    if protocol == "nvlink":
-        validate_receive_buffers(deployment.receive_buffers, protocol)
+    sp_size = cfg.training.sp_ulysses_size * cfg.training.sp_ring_size
+    if protocol in ARENA_PROTOCOLS:
+        validate_receive_buffers(deployment.receive_buffers, protocol, sp_size=sp_size)
         return protocol, None, None
     if protocol == "rdma":
+        validate_receive_buffers(deployment.receive_buffers, protocol, sp_size=sp_size)
         try:
             devices = rdma_device_resolver(
                 mooncake.rdma_devices,
@@ -514,14 +551,15 @@ def _managed_local_environment(
         f"http://127.0.0.1:{server.port}" for server in managed.capture_servers
     ]
     values = {
-        "MOONCAKE_METADATA_SERVER": (
-            f"http://127.0.0.1:{mooncake.metadata_port}/metadata"
-        ),
-        "MOONCAKE_MASTER_SERVER_ADDR": f"127.0.0.1:{mooncake.rpc_port}",
         "MOONCAKE_LOCAL_HOSTNAME": mooncake.local_hostname,
         "MOONCAKE_PROTOCOL": protocol,
         "DISAGG_SERVER_URLS": ",".join(server_urls),
     }
+    if protocol not in ARENA_PROTOCOLS:
+        values["MOONCAKE_METADATA_SERVER"] = (
+            f"http://127.0.0.1:{mooncake.metadata_port}/metadata"
+        )
+        values["MOONCAKE_MASTER_SERVER_ADDR"] = f"127.0.0.1:{mooncake.rpc_port}"
     # Under rdma the list is always resolved; Mooncake treats an empty one as
     # auto-discovery with a silent TCP fallback.
     if rdma_devices:
@@ -560,28 +598,45 @@ def _managed_rdma_memlock_bytes(
 
 def _mooncake_transport_env(protocol: str) -> dict[str, str]:
     # Mooncake picks NVLink over present RDMA NICs only when this is set.
-    return {"MC_FORCE_MNNVL": "1"} if protocol == "nvlink" else {}
+    if protocol == "nvlink_intra":
+        return {"MC_INTRANODE_NVLINK": "1"}
+    if protocol == "nvlink":
+        return {"MC_FORCE_MNNVL": "1"}
+    if (
+        protocol == "tcp"
+        and _device_visibility_env_var() == "ASCEND_RT_VISIBLE_DEVICES"
+    ):
+        # mooncake-transfer-engine-npu still probes the Ascend transport on TCP
+        # unless MC_FORCE_TCP=1 forces the pure TCP transport.
+        return {"MC_FORCE_TCP": "1"}
+    return {}
 
 
 def _device_visibility_env_var() -> str:
     """Visible-devices env var for the active accelerator.
 
-    Kept torch-free for supervisor processes: ``torch_npu`` is detected by
-    module availability, after explicit env markers.
+    Kept torch-free for supervisor processes: external accelerator packages are
+    detected by module availability, after explicit env markers.
     """
     forced = os.environ.get("SPECFORGE_DEVICE")
     if forced == "npu":
         return "ASCEND_RT_VISIBLE_DEVICES"
+    if forced == "musa":
+        return "MUSA_VISIBLE_DEVICES"
     if forced == "cuda":
         return "CUDA_VISIBLE_DEVICES"
     if os.environ.get("ASCEND_RT_VISIBLE_DEVICES") or os.environ.get(
         "ASCEND_VISIBLE_DEVICES"
     ):
         return "ASCEND_RT_VISIBLE_DEVICES"
+    if os.environ.get("MUSA_VISIBLE_DEVICES"):
+        return "MUSA_VISIBLE_DEVICES"
     if os.environ.get("CUDA_VISIBLE_DEVICES"):
         return "CUDA_VISIBLE_DEVICES"
     if importlib.util.find_spec("torch_npu") is not None:
         return "ASCEND_RT_VISIBLE_DEVICES"
+    if importlib.util.find_spec("torch_musa") is not None:
+        return "MUSA_VISIBLE_DEVICES"
     return "CUDA_VISIBLE_DEVICES"
 
 
@@ -591,7 +646,7 @@ def _hidden_devices_env_value(device_visibility_env: str) -> Optional[str]:
     The Ascend driver rejects an empty ``ASCEND_RT_VISIBLE_DEVICES``, so
     there the variable must be unset (``None``) instead of emptied.
     """
-    return "" if device_visibility_env == "CUDA_VISIBLE_DEVICES" else None
+    return None if device_visibility_env == "ASCEND_RT_VISIBLE_DEVICES" else ""
 
 
 def _sglang_argv(
@@ -624,41 +679,53 @@ def _sglang_argv(
 
 
 def _capture_flags(server_capture: str, contract) -> tuple[str, ...]:
-    """SGLang flags enabling spec capture for the selected server backend."""
-    layer_ids = tuple(str(layer) for layer in contract.aux_layer_ids)
-    if server_capture == "plugin":
-        # The plugin (enabled by SPECFORGE_SPEC_CAPTURE) reads the aux and
-        # last hidden states that full hidden-state capture produces. With
-        # --enable-return-aux-hidden-states, --speculative-algorithm only names
-        # the capture convention: SGLang resets it, so no draft runs.
-        return (
-            "--speculative-algorithm",
-            contract.method.upper(),
-            "--enable-return-aux-hidden-states",
-            "--return-aux-hidden-state-layer-ids",
-            *layer_ids,
-            "--return-hidden-states-mode",
-            "full",
+    """SGLang flags enabling the plugin's native auxiliary capture."""
+    if server_capture != "plugin":
+        raise ValueError(f"Unsupported server capture backend: {server_capture!r}")
+    # With aux capture enabled, the algorithm names the capture convention only;
+    # SGLang resets it so no draft runs.
+    flags = [
+        "--speculative-algorithm",
+        contract.method.upper(),
+        "--enable-return-aux-hidden-states",
+        "--return-aux-hidden-state-layer-ids",
+        *(str(layer) for layer in contract.aux_layer_ids),
+        "--return-hidden-states-mode",
+        "full",
+    ]
+    if contract.target_hidden_source is not None:
+        flags.extend(
+            ("--return-aux-hidden-state-source", contract.target_hidden_source)
         )
-    return (
-        "--enable-spec-capture",
-        "--spec-capture-method",
-        contract.method,
-        "--spec-capture-aux-layer-ids",
-        *layer_ids,
-    )
+    if contract.mtp_hidden_size is not None:
+        flags.append("--enable-return-mtp-hidden-states")
+    return tuple(flags)
 
 
 def _managed_local_services(
     cfg: Config,
     *,
-    algorithm: "AlgorithmRegistration",
+    contract,
     shared_env: Mapping[str, str],
+    server_capture: Optional[str],
 ) -> tuple[ServiceSpec, ...]:
-    from specforge.training.capture_contract import resolve_server_capture_contract
+    """The owned Mooncake master and capture servers.
 
+    *server_capture* selects the capture flags; None (``auto`` before or
+    without resolution) renders the servers without them.
+    """
     deployment = cfg.deployment.disaggregated
     assert deployment is not None and deployment.managed_local is not None
+    if (
+        server_capture is not None
+        and contract is not None
+        and contract.mtp_hidden_size is not None
+        and not cfg.model.sglang_disable_radix_cache
+    ):
+        raise ValueError(
+            "mtp_hidden capture requires --disable-radix-cache "
+            "(set model.sglang_disable_radix_cache=true)"
+        )
     managed = deployment.managed_local
     mooncake = managed.mooncake
     control_dir = Path(deployment.control_dir)
@@ -676,41 +743,52 @@ def _managed_local_services(
         else None
     )
 
-    mooncake_service = ServiceSpec(
-        command=CommandSpec(
-            "mooncake",
-            (
-                "mooncake_master",
-                "--enable_http_metadata_server=true",
-                "--http_metadata_server_host=127.0.0.1",
-                f"--rpc_port={mooncake.rpc_port}",
-                f"--http_metadata_server_port={mooncake.metadata_port}",
-                f"--metrics_port={mooncake.metrics_port}",
-                *(
-                    (f"--default_kv_lease_ttl={mooncake.default_kv_lease_ttl_ms}",)
-                    if mooncake.default_kv_lease_ttl_ms is not None
-                    else ()
+    uses_store = shared_env["MOONCAKE_PROTOCOL"] not in ARENA_PROTOCOLS
+    mooncake_services: tuple[ServiceSpec, ...] = ()
+    if uses_store:
+        mooncake_services = (
+            ServiceSpec(
+                command=CommandSpec(
+                    "mooncake",
+                    (
+                        "mooncake_master",
+                        "--enable_http_metadata_server=true",
+                        "--http_metadata_server_host=127.0.0.1",
+                        f"--rpc_port={mooncake.rpc_port}",
+                        f"--http_metadata_server_port={mooncake.metadata_port}",
+                        f"--metrics_port={mooncake.metrics_port}",
+                        *(
+                            (
+                                f"--default_kv_lease_ttl={mooncake.default_kv_lease_ttl_ms}",
+                            )
+                            if mooncake.default_kv_lease_ttl_ms is not None
+                            else ()
+                        ),
+                    ),
+                    {
+                        device_visibility_env: _hidden_devices_env_value(
+                            device_visibility_env
+                        )
+                    },
                 ),
+                readiness=ReadinessSpec(
+                    "mooncake",
+                    shared_env["MOONCAKE_METADATA_SERVER"]
+                    + "?key=specforge-health-check",
+                    mooncake.startup_timeout_s,
+                    tcp_host="127.0.0.1",
+                    tcp_port=mooncake.rpc_port,
+                    probe_timeout_s=mooncake.probe_timeout_s,
+                ),
+                log_path=str(log_dir / "mooncake.log"),
+                phase=0,
             ),
-            {device_visibility_env: _hidden_devices_env_value(device_visibility_env)},
-        ),
-        readiness=ReadinessSpec(
-            "mooncake",
-            shared_env["MOONCAKE_METADATA_SERVER"] + "?key=specforge-health-check",
-            mooncake.startup_timeout_s,
-            tcp_host="127.0.0.1",
-            tcp_port=mooncake.rpc_port,
-            probe_timeout_s=mooncake.probe_timeout_s,
-        ),
-        log_path=str(log_dir / "mooncake.log"),
-        phase=0,
-    )
+        )
 
-    contract = resolve_server_capture_contract(cfg, algorithm=algorithm)
     capture_services = []
     for index, server in enumerate(managed.capture_servers):
         argv = [
-            sys.executable,
+            server.python_executable or sys.executable,
             "-m",
             "sglang.launch_server",
             "--model-path",
@@ -724,12 +802,17 @@ def _managed_local_services(
             argv.extend(("--download-dir", cfg.model.cache_dir))
         argv.extend(
             [
-                "--skip-tokenizer-init",
+                # prompts with media are sent as text
+                *(() if cfg.data.media_kinds else ("--skip-tokenizer-init",)),
                 "--tp-size",
                 str(server.tp_size),
                 "--chunked-prefill-size",
                 "-1",
-                *_capture_flags(deployment.server_capture, contract),
+                *(
+                    _capture_flags(server_capture, contract)
+                    if server_capture is not None
+                    else ()
+                ),
                 "--host",
                 "127.0.0.1",
                 "--port",
@@ -764,7 +847,13 @@ def _managed_local_services(
         argv.extend(cfg.model.sglang_extra_args)
         argv.extend(server.extra_args)
         gpu_put = server.gpu_put if server.gpu_put is not None else default_gpu_put
+        python_env: dict[str, Optional[str]] = {}
+        if server.python_executable:
+            python_env = {"PYTHONPATH": None, "VIRTUAL_ENV": None}
+            if directory := os.path.dirname(server.python_executable):
+                python_env["PATH"] = directory + os.pathsep + os.environ.get("PATH", "")
         service_env = {
+            **python_env,
             # Validated not to overlap the keys below, which win regardless.
             **server.env,
             **shared_env,
@@ -774,9 +863,16 @@ def _managed_local_services(
                 if gpu_put is not None
                 else {}
             ),
-            "SPECFORGE_SPEC_CAPTURE": (
-                "1" if deployment.server_capture == "plugin" else "0"
+            **(
+                {
+                    "SGLANG_SPEC_CAPTURE_PREFIX_CACHE_BYTES": str(
+                        server.prefix_cache_bytes
+                    )
+                }
+                if server.prefix_cache_bytes is not None
+                else {}
             ),
+            **({"SPECFORGE_SPEC_CAPTURE": "1"} if server_capture is not None else {}),
             "FLASHINFER_DISABLE_VERSION_CHECK": "1",
             "MOONCAKE_GLOBAL_SEGMENT_SIZE": str(mooncake.global_segment_size_bytes),
             "MOONCAKE_LOCAL_BUFFER_SIZE": str(mooncake.local_buffer_size_bytes),
@@ -801,7 +897,7 @@ def _managed_local_services(
                 phase=1,
             )
         )
-    return (mooncake_service, *capture_services)
+    return (*mooncake_services, *capture_services)
 
 
 def _trainer_preflight_checks(
@@ -907,7 +1003,7 @@ def _validate_consumer_database(
     if not database:
         raise ValueError("online disaggregated consumer requires a metadata database")
     state_owner = int(base_env["RANK"]) == 0 if distributed else node_rank in (None, 0)
-    if cfg.training.resume_from:
+    if cfg.resume_path:
         if state_owner and not os.path.exists(database):
             raise ValueError(
                 f"consumer resume requires the retained metadata database: {database}"
@@ -923,6 +1019,27 @@ def _validate_consumer_database(
             "online consumer metadata database must use a fresh attempt path; "
             f"found {stale}"
         )
+
+
+def _refuse_unnamed_migration(cfg: Config) -> None:
+    """Refuse a resume the trainer would refuse, before a worker starts.
+
+    An online consumer that fails publishes its failure, and the producer then
+    drops every capture of the attempt: the run could no longer follow the
+    advice in the error.
+    """
+    resume_from = cfg.resume_path
+    if resume_from is None or cfg.training.runtime is not None:
+        return
+    from specforge.training.checkpoint import CheckpointManager, unnamed_migration
+
+    try:
+        saved_runtime = CheckpointManager.recorded_runtime(resume_from)
+    except FileNotFoundError:
+        # planned on a host without the checkpoint: the trainer reads it
+        return
+    if saved_runtime in (None, "fsdp"):
+        raise unnamed_migration(resume_from)
 
 
 def _validate_capture_urls(
@@ -962,6 +1079,9 @@ def build_launch_plan(
     worker_prefix: Optional[Sequence[str]] = None,
     torchrun_prefix: Optional[Sequence[str]] = None,
     rdma_device_resolver: Optional[Callable[..., str]] = None,
+    capture_module_probe: Optional[
+        Callable[[CommandSpec, Sequence[str]], list[str]]
+    ] = None,
 ) -> LaunchPlan:
     """Resolve one validated config into a side-effect-free process plan.
 
@@ -970,6 +1090,10 @@ def build_launch_plan(
     env) -> device list``). A probe that fails is recorded as
     ``managed_rdma_error`` instead of raising, so the plan still renders on a
     host without the HCAs, and the managed preflight refuses to launch it.
+    A managed-local stack with ``server_capture`` ``auto`` likewise inspects
+    each capture server's interpreter; *capture_module_probe* replaces that
+    probe (``(command, modules) -> missing modules``) and a failed resolution
+    is recorded as ``server_capture_error``.
     """
     if cfg.mode == "online":
         if cfg.deployment.mode != "disaggregated":
@@ -1017,6 +1141,8 @@ def build_launch_plan(
                     f"exists: {deployment.control_dir}"
                 )
     role = _resolve_role(cfg, requested_role, distributed=distributed)
+    if cfg.mode == "online" and role in ("producer", "both"):
+        resolve_dispatch_watermarks(cfg, env=base_env)
     topology = cfg.deployment.trainer
     if role == "both" and topology.nnodes > 1:
         raise ValueError(
@@ -1065,6 +1191,7 @@ def build_launch_plan(
             consumer_env[_MANAGED_CHILD_ENV] = "1"
 
     _validate_capture_urls(cfg, role=role, base_env=base_env)
+    _refuse_unnamed_migration(cfg)
     _validate_consumer_database(
         cfg,
         role=role,
@@ -1075,12 +1202,14 @@ def build_launch_plan(
     )
     if distributed:
         assert role != "both"
-        if role == "producer" and int(base_env["WORLD_SIZE"]) > 1:
-            raise ValueError(
-                "producer must be a direct single process, not a multi-rank "
-                "torchrun worker"
-            )
-        if role != "producer":
+        if role == "producer":
+            if int(base_env["WORLD_SIZE"]) > 1:
+                raise ValueError(
+                    "producer must be a direct single process, not a multi-rank "
+                    "torchrun worker"
+                )
+            cfg.validate_world_size(topology.nnodes * topology.nproc_per_node)
+        else:
             actual_world_size = int(base_env["WORLD_SIZE"])
             expected_world_size = topology.nnodes * topology.nproc_per_node
             if actual_world_size != expected_world_size:
@@ -1103,6 +1232,7 @@ def build_launch_plan(
         ("--module", "specforge.cli") if use_module_entry else worker_prefix
     )
     if role == "producer":
+        cfg.validate_world_size(topology.nnodes * topology.nproc_per_node)
         return LaunchPlan("worker", role, worker_env=producer_env)
     if role in ("all", "consumer"):
         command = _trainer_command(
@@ -1127,6 +1257,27 @@ def build_launch_plan(
             )
         return LaunchPlan("command", role, commands=(command,))
 
+    if managed_local is not None:
+        from specforge.training.capture_contract import resolve_server_capture_contract
+
+        contract = resolve_server_capture_contract(cfg, algorithm=algorithm)
+        requested_capture = requested_server_capture(cfg, base_env)
+        server_capture: str = requested_capture
+        server_capture_error: Optional[str] = None
+        if requested_capture == "auto":
+            server_capture, server_capture_error = _detect_server_capture(
+                _managed_local_services(
+                    cfg,
+                    contract=contract,
+                    shared_env=managed_environment,
+                    server_capture=None,
+                ),
+                capture_module_probe or _missing_capture_modules,
+                mtp_hidden=contract.mtp_hidden_size is not None,
+            )
+        if server_capture != "auto":
+            # The managed producer reads the resolution instead of re-probing.
+            producer_env["DISAGG_SERVER_CAPTURE"] = server_capture
     producer = CommandSpec(
         "producer",
         tuple(_worker_argv(worker_prefix, config_path, "producer", overrides)),
@@ -1149,16 +1300,29 @@ def build_launch_plan(
             "both",
             commands=(producer, consumer),
             services=_managed_local_services(
-                cfg, algorithm=algorithm, shared_env=managed_environment
+                cfg,
+                contract=contract,
+                shared_env=managed_environment,
+                server_capture=None if server_capture == "auto" else server_capture,
             ),
             managed_root=deployment.control_dir,
             managed_ports=(
-                managed_local.mooncake.rpc_port,
-                managed_local.mooncake.metadata_port,
-                managed_local.mooncake.metrics_port,
+                *(
+                    (
+                        managed_local.mooncake.rpc_port,
+                        managed_local.mooncake.metadata_port,
+                        managed_local.mooncake.metrics_port,
+                    )
+                    if managed_environment["MOONCAKE_PROTOCOL"] not in ARENA_PROTOCOLS
+                    else ()
+                ),
                 *[server.port for server in managed_local.capture_servers],
             ),
-            server_capture=deployment.server_capture,
+            server_capture=server_capture,
+            server_capture_detected=(
+                requested_capture == "auto" and server_capture != "auto"
+            ),
+            server_capture_error=server_capture_error,
             managed_rdma_memlock_bytes=_managed_rdma_memlock_bytes(
                 cfg, managed_environment
             ),
@@ -1238,11 +1402,155 @@ def _terminate_processes(
                 pass
 
 
+#: What each capture backend needs in a capture server's interpreter: a module,
+#: or ``module:attribute`` for an attribute the module must define.
+_SERVER_CAPTURE_REQUIREMENTS = {
+    "plugin": (
+        "specforge_sglang_capture",
+        "sglang.srt.model_executor.forward_observer",
+        # Scheduler.defer_response(req, completion) takes this completion
+        # protocol; the earlier deferred-output revision lacks both.
+        "sglang.srt.managers.deferred_output:ResponseCompletion",
+    ),
+}
+_MTP_CAPTURE_REQUIREMENTS = ("sglang.srt.state_capturer.mtp_hidden:MTPHiddenCapturer",)
+_SERVER_CAPTURE_INSTALL = {
+    "plugin": (
+        "the specforge-sglang-capture plugin (pip install --no-deps "
+        "plugins/sglang-spec-capture) on an SGLang build with forward "
+        "observers and deferred outputs"
+    ),
+}
+
+
+def _capture_requirements(backend: str, *, mtp_hidden: bool = False) -> tuple[str, ...]:
+    requirements = _SERVER_CAPTURE_REQUIREMENTS[backend]
+    if mtp_hidden:
+        return (*requirements, *_MTP_CAPTURE_REQUIREMENTS)
+    return requirements
+
+
+def _capture_install_hint(backend: str, *, mtp_hidden: bool = False) -> str:
+    hint = _SERVER_CAPTURE_INSTALL[backend]
+    if mtp_hidden:
+        return f"{hint} and --enable-return-mtp-hidden-states support"
+    return hint
+
+
 def _module_available(name: str) -> bool:
+    module, _, attribute = name.partition(":")
     try:
-        return importlib.util.find_spec(name) is not None
-    except ModuleNotFoundError:
+        if importlib.util.find_spec(module) is None:
+            return False
+        return not attribute or hasattr(importlib.import_module(module), attribute)
+    except Exception:
         return False
+
+
+def _missing_capture_modules(command: CommandSpec, modules: Sequence[str]) -> list[str]:
+    """Entries of *modules* (``module`` or ``module:attribute``) that the
+    capture server's interpreter cannot resolve."""
+    if command.argv[0] == sys.executable and "PYTHONPATH" not in command.env:
+        return [module for module in modules if not _module_available(module)]
+    # Probe the server's environment without enabling its plugin.
+    env = {
+        name: value
+        for name, value in {**os.environ, **command.env}.items()
+        if value is not None
+    }
+    env.update(
+        SPECFORGE_SPEC_CAPTURE="0",
+        CUDA_VISIBLE_DEVICES="",
+        HIP_VISIBLE_DEVICES="",
+        MUSA_VISIBLE_DEVICES="",
+    )
+    env.pop("ASCEND_RT_VISIBLE_DEVICES", None)
+    env.pop("ASCEND_VISIBLE_DEVICES", None)
+    probe = """import importlib, importlib.util, json, sys
+missing = []
+for name in sys.argv[1:]:
+    module, _, attribute = name.partition(":")
+    try:
+        found = importlib.util.find_spec(module) is not None and (
+            not attribute or hasattr(importlib.import_module(module), attribute)
+        )
+    except Exception:
+        found = False
+    if not found:
+        missing.append(name)
+print(json.dumps(missing))
+"""
+    try:
+        result = subprocess.run(
+            [
+                command.argv[0],
+                "-c",
+                probe,
+                (
+                    "mooncake.engine"
+                    if command.env.get("MOONCAKE_PROTOCOL") in ARENA_PROTOCOLS
+                    else "mooncake.store"
+                ),
+                *modules,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+        return json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        detail = getattr(exc, "stderr", None) or str(exc)
+        raise RuntimeError(
+            f"Cannot inspect {command.label} Python {command.argv[0]!r}: {detail}. "
+            "Check capture_servers[].python_executable and install its capture dependencies."
+        ) from exc
+
+
+def requested_server_capture(cfg: Config, env: Mapping[str, str]) -> str:
+    """The requested capture backend: an explicit ``plugin`` in the
+    deployment config, else ``DISAGG_SERVER_CAPTURE``, else ``auto``."""
+    deployment = cfg.deployment.disaggregated
+    configured = deployment.server_capture if deployment is not None else "auto"
+    if configured != "auto":
+        return configured
+    requested = env.get("DISAGG_SERVER_CAPTURE") or "auto"
+    if requested not in ("auto", *_SERVER_CAPTURE_REQUIREMENTS):
+        raise ValueError(
+            "DISAGG_SERVER_CAPTURE must be auto or plugin, " f"got {requested!r}"
+        )
+    return requested
+
+
+def _detect_server_capture(
+    services: Sequence[ServiceSpec],
+    probe: Callable[[CommandSpec, Sequence[str]], list[str]],
+    *,
+    mtp_hidden: bool = False,
+) -> tuple[str, Optional[str]]:
+    """Resolve ``auto`` only when every capture server supports the plugin."""
+    requirements = _capture_requirements("plugin", mtp_hidden=mtp_hidden)
+    detected = False
+    for service in services:
+        command = service.command
+        if not command.label.startswith("capture-server-"):
+            continue
+        try:
+            missing = probe(command, requirements)
+        except RuntimeError as exc:
+            return "auto", str(exc)
+        if missing:
+            return "auto", (
+                "deployment.disaggregated.server_capture=auto found no capture "
+                f"backend for {command.label} using {command.argv[0]!r}; "
+                f"install {_capture_install_hint('plugin', mtp_hidden=mtp_hidden)}; "
+                f"missing {missing}"
+            )
+        detected = True
+    if not detected:
+        return "auto", "No capture servers were configured for plugin detection"
+    return "plugin", None
 
 
 def _managed_rdma_preflight(plan: LaunchPlan) -> None:
@@ -1291,6 +1599,25 @@ def _managed_rdma_preflight(plan: LaunchPlan) -> None:
         )
 
 
+def _managed_nvlink_preflight(plan: LaunchPlan) -> None:
+    """Refuse an NVLink stack whose environment overrides the arena transport."""
+    for command in (*(service.command for service in plan.services), *plan.commands):
+        protocol = command.env.get("MOONCAKE_PROTOCOL")
+        if protocol not in ARENA_PROTOCOLS:
+            continue
+        child_env = {
+            name: value
+            for name, value in {**os.environ, **command.env}.items()
+            if value is not None
+        }
+        validate_arena_transport_env(
+            protocol,
+            child_env,
+            error_cls=RuntimeError,
+            where=f"the {command.label} environment",
+        )
+
+
 def _managed_preflight(plan: LaunchPlan) -> None:
     if plan.managed_root is None:
         raise ValueError("managed supervisor plan is missing managed_root")
@@ -1298,37 +1625,41 @@ def _managed_preflight(plan: LaunchPlan) -> None:
         raise ValueError(
             f"managed_local requires a fresh control_dir: {plan.managed_root}"
         )
-    if shutil.which("mooncake_master") is None:
+    uses_store = any(service.command.label == "mooncake" for service in plan.services)
+    if uses_store and shutil.which("mooncake_master") is None:
         raise RuntimeError("managed_local requires mooncake_master on PATH")
+    required_mooncake_module = "mooncake.store" if uses_store else "mooncake.engine"
     try:
-        mooncake_available = importlib.util.find_spec("mooncake.store") is not None
+        mooncake_available = (
+            importlib.util.find_spec(required_mooncake_module) is not None
+        )
     except ModuleNotFoundError:
         mooncake_available = False
     if not mooncake_available:
-        raise RuntimeError("managed_local requires the mooncake Python package")
-    if plan.server_capture == "plugin":
-        missing = [
-            module
-            for module in (
-                "specforge_sglang_capture",
-                "sglang.srt.model_executor.forward_observer",
-                "sglang.srt.managers.deferred_output",
-            )
-            if not _module_available(module)
-        ]
+        raise RuntimeError(
+            f"managed_local requires the mooncake Python package ({required_mooncake_module})"
+        )
+    if plan.server_capture_error is not None:
+        raise RuntimeError(plan.server_capture_error)
+    # Planning already probed these interpreters when it resolved auto.
+    capture_services = () if plan.server_capture_detected else plan.services
+    for service in capture_services:
+        if not service.command.label.startswith("capture-server-"):
+            continue
+        mtp_hidden = "--enable-return-mtp-hidden-states" in service.command.argv
+        missing = _missing_capture_modules(
+            service.command,
+            _capture_requirements(plan.server_capture, mtp_hidden=mtp_hidden),
+        )
         if missing:
             raise RuntimeError(
-                "managed_local server_capture=plugin requires the "
-                "specforge-sglang-capture plugin (pip install --no-deps "
-                "plugins/sglang-spec-capture) on an SGLang build with forward "
-                f"observers and deferred outputs; missing {missing}"
+                "managed_local requires "
+                f"{_capture_install_hint(plan.server_capture, mtp_hidden=mtp_hidden)} "
+                f"for {service.command.label} using {service.command.argv[0]!r}; "
+                f"missing {missing}"
             )
-    elif not _module_available("sglang.srt.spec_capture_sink"):
-        raise RuntimeError(
-            "managed_local requires patched SGLang spec capture; run "
-            "scripts/apply_sglang_spec_capture_patch.sh"
-        )
     _managed_rdma_preflight(plan)
+    _managed_nvlink_preflight(plan)
 
     for port in plan.managed_ports:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:

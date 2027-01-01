@@ -20,24 +20,25 @@ def _payload(
 ) -> dict:
     model = {
         "target_model_path": "target",
-        "draft_model_config": "draft.json",
         "input_modality": modality,
     }
     if algorithm in {"eagle3", "peagle"} and mode == "online":
         model["vocab_mapping_path"] = "mapping.pt"
     training = {
-        "strategy": algorithm,
         "max_steps": 1,
         "attention_backend": "flex_attention",
         "batch_size": 1,
     }
+    draft = f"specforge/config/draft/presets/qwen3-8b-{algorithm}.yaml"
     if mode == "offline":
         return {
+            "draft": draft,
             "model": model,
             "data": {"hidden_states_path": "features"},
             "training": training,
         }
     return {
+        "draft": draft,
         "model": model,
         "data": {"train_data_path": "prompts.jsonl"},
         "training": training,
@@ -53,18 +54,29 @@ def _payload(
 
 
 class ApplicationCompositionTest(unittest.TestCase):
+    def test_legacy_execution_options_are_rejected_with_or_without_resume(self):
+        for resume in (False, True):
+            payload = _payload("dflash", mode="offline")
+            payload["training"]["loss_execution"] = {"chunk_size": 7}
+            if resume:
+                payload["resume"] = "checkpoint"
+            with self.assertRaisesRegex(ValueError, "loss_execution"):
+                Config.model_validate(payload)
+
     def test_resolve_run_pairs_config_with_one_registration(self):
         config = Config.model_validate(_payload())
 
         resolved = resolve_run(config)
 
-        self.assertIs(config, resolved.config)
+        self.assertEqual(config.model, resolved.config.model)
         self.assertEqual("eagle3", resolved.algorithm.name)
 
     def test_unknown_algorithm_fails_at_the_composition_root(self):
-        config = Config.model_validate(_payload("unknown"))
+        payload = _payload()
+        payload["training"]["objective"] = "unknown"
+        config = Config.model_validate(payload)
 
-        with self.assertRaisesRegex(ValueError, "registered algorithms"):
+        with self.assertRaisesRegex(ValueError, "unknown objective"):
             resolve_run(config)
 
     def test_training_domain_has_no_duplicate_deployment_fields(self):
@@ -83,11 +95,12 @@ class ApplicationCompositionTest(unittest.TestCase):
         ):
             resolve_run(config)
 
-    def test_peagle_offline_remains_unsupported(self):
+    def test_peagle_offline_is_supported(self):
         config = Config.model_validate(_payload("peagle", mode="offline"))
 
-        with self.assertRaisesRegex(ValueError, "no offline feature contract"):
-            resolve_run(config)
+        self.assertIsNotNone(
+            resolve_run(config).algorithm.providers.offline_for("text")
+        )
 
     def test_dspark_offline_resolves_its_registered_provider(self):
         resolved = resolve_run(
@@ -95,7 +108,7 @@ class ApplicationCompositionTest(unittest.TestCase):
         )
 
         provider = resolved.algorithm.providers.offline_for("text")
-        self.assertEqual("dspark_offline_v1", provider.normalizer_id)
+        self.assertEqual("canonical_unshifted_v1", provider.normalizer_id)
 
     def test_application_planning_defends_offline_data_parallelism(self):
         config = Config.model_validate(_payload(mode="offline"))
@@ -107,6 +120,188 @@ class ApplicationCompositionTest(unittest.TestCase):
         ):
             _validate_training_topology(invalid_config, FeatureMode.OFFLINE)
 
+    def test_online_usp_follows_registered_sequence_parallel_support(self):
+        block_presets = {
+            "dflash": "specforge/config/draft/presets/qwen3-8b-dflash.yaml",
+            "dflash2": "specforge/config/draft/presets/qwen3.8-27b-dflash2.yaml",
+            "domino": "specforge/config/draft/presets/qwen3-8b-domino.yaml",
+            "dspark": "specforge/config/draft/presets/qwen3-8b-dspark.yaml",
+        }
+        for family, preset in block_presets.items():
+            with self.subTest(family=family):
+                payload = _payload("dflash")
+                payload["draft"] = preset
+                payload["training"].update(
+                    {
+                        "attention_backend": "usp",
+                        "sp_ulysses_size": 2,
+                        "sp_ring_size": 1,
+                    }
+                )
+                resolved = resolve_run(Config.model_validate(payload))
+                self.assertEqual(resolved.config.training.attention_backend, "usp")
+
+                ring_payload = _payload("dflash")
+                ring_payload["draft"] = preset
+                ring_payload["training"].update(
+                    {
+                        "attention_backend": "usp",
+                        "sp_ulysses_size": 1,
+                        "sp_ring_size": 2,
+                    }
+                )
+                with self.assertRaisesRegex(ValueError, "ring sequence parallelism"):
+                    resolve_run(Config.model_validate(ring_payload))
+
+        eagle3_payload = _payload("eagle3")
+        eagle3_payload["training"].update(
+            {
+                "attention_backend": "usp",
+                "sp_ulysses_size": 2,
+                "sp_ring_size": 2,
+            }
+        )
+        eagle3_resolved = resolve_run(Config.model_validate(eagle3_payload))
+        self.assertEqual(eagle3_resolved.config.training.sp_ring_size, 2)
+
+        for unsupported in ("dspine", "peagle"):
+            with self.subTest(unsupported=unsupported):
+                payload = _payload(unsupported)
+                payload["training"].update(
+                    {
+                        "attention_backend": "usp",
+                        "sp_ulysses_size": 2,
+                        "sp_ring_size": 1,
+                    }
+                )
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "sequence parallelism requires an objective supporting USP",
+                ):
+                    resolve_run(Config.model_validate(payload))
+
+    def test_resolve_run_rejects_eagle3_cached_flash_or_usp_with_sliding_window_or_dropout(
+        self,
+    ):
+        import yaml
+
+        flex_payload = _payload("eagle3")
+        flex_payload["draft"] = "specforge/config/draft/presets/qwen3-4b-eagle4.yaml"
+        flex_payload["model"].pop("vocab_mapping_path")
+        self.assertEqual(
+            resolve_run(
+                Config.model_validate(flex_payload)
+            ).config.training.attention_backend,
+            "flex_attention",
+        )
+
+        for backend, sp_ulysses in (("usp", 2), ("fa", 1)):
+            with self.subTest(backend=backend):
+                bad = _payload("eagle3")
+                bad["draft"] = "specforge/config/draft/presets/qwen3-4b-eagle4.yaml"
+                bad["model"].pop("vocab_mapping_path")
+                bad["training"].update(
+                    {
+                        "role": "producer",
+                        "attention_backend": backend,
+                        "sp_ulysses_size": sp_ulysses,
+                        "sp_ring_size": 1,
+                    }
+                )
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "cached Flash/USP requires causal full attention without dropout",
+                ):
+                    resolve_run(Config.model_validate(bad))
+
+        eagle3_draft = yaml.safe_load(
+            Path("specforge/config/draft/presets/qwen3-8b-eagle3.yaml").read_text()
+        )
+        next(iter(eagle3_draft["attention_configs"].values()))[
+            "attention_dropout"
+        ] = 0.1
+        dropout_payload = _payload("eagle3")
+        dropout_payload["draft"] = eagle3_draft
+        dropout_payload["training"].update(
+            {
+                "role": "producer",
+                "attention_backend": "usp",
+                "sp_ulysses_size": 2,
+                "sp_ring_size": 1,
+            }
+        )
+        with self.assertRaisesRegex(
+            ValueError,
+            "cached Flash/USP requires causal full attention without dropout",
+        ):
+            resolve_run(Config.model_validate(dropout_payload))
+
+    def test_resolve_run_validates_draft_head_divisibility_for_sp_ulysses(self):
+        import yaml
+
+        for algorithm in ("dspark", "eagle3"):
+            with self.subTest(algorithm=algorithm):
+                bad_q = _payload(algorithm)
+                bad_q["training"].update(
+                    {
+                        "role": "producer",
+                        "attention_backend": "usp",
+                        "sp_ulysses_size": 3,
+                        "sp_ring_size": 1,
+                    }
+                )
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "num_attention_heads=32 must be divisible by sp_ulysses_size=3",
+                ):
+                    resolve_run(Config.model_validate(bad_q))
+
+        block_draft = yaml.safe_load(
+            Path("specforge/config/draft/presets/qwen3-8b-dspark.yaml").read_text()
+        )
+        block_attn = next(iter(block_draft["attention_configs"].values()))
+        block_attn["num_attention_heads"] = 12
+        block_attn["num_key_value_heads"] = 3
+        for sp_ulysses, expected in (
+            (2, "num_key_value_heads=3 must be divisible by sp_ulysses_size=2"),
+            (4, "sp_ulysses_size=4 must be divisible by num_key_value_heads=3"),
+        ):
+            with self.subTest(block_sp_ulysses=sp_ulysses):
+                bad_kv = _payload("dspark")
+                bad_kv["draft"] = block_draft
+                bad_kv["training"].update(
+                    {
+                        "role": "producer",
+                        "attention_backend": "usp",
+                        "sp_ulysses_size": sp_ulysses,
+                        "sp_ring_size": 1,
+                    }
+                )
+                with self.assertRaisesRegex(ValueError, expected):
+                    resolve_run(Config.model_validate(bad_kv))
+
+        eagle_draft = yaml.safe_load(
+            Path("specforge/config/draft/presets/qwen3-8b-eagle3.yaml").read_text()
+        )
+        eagle_attn = next(iter(eagle_draft["attention_configs"].values()))
+        eagle_attn["num_attention_heads"] = 12
+        eagle_attn["num_key_value_heads"] = 3
+        eagle_ok = _payload("eagle3")
+        eagle_ok["draft"] = eagle_draft
+        eagle_ok["training"].update(
+            {
+                "attention_backend": "usp",
+                "sp_ulysses_size": 4,
+                "sp_ring_size": 1,
+            }
+        )
+        self.assertEqual(
+            resolve_run(
+                Config.model_validate(eagle_ok)
+            ).config.training.sp_ulysses_size,
+            4,
+        )
+
     def test_peagle_remains_server_streaming_capable(self):
         resolved = resolve_run(Config.model_validate(_payload("peagle")))
 
@@ -117,16 +312,12 @@ class ApplicationCompositionTest(unittest.TestCase):
         payload = _payload("eagle3")
         payload["model"]["draft_num_hidden_layers"] = 2
 
-        with self.assertRaisesRegex(
-            ValueError, "requires model.draft_num_hidden_layers=1"
-        ):
+        with self.assertRaisesRegex(ValueError, "draft_num_hidden_layers"):
             resolve_run(Config.model_validate(payload))
 
         domino = _payload("domino")
         domino["model"]["draft_block_size"] = 8
-        with self.assertRaisesRegex(
-            ValueError, "does not support model.draft_block_size"
-        ):
+        with self.assertRaisesRegex(ValueError, "draft_block_size"):
             resolve_run(Config.model_validate(domino))
 
     def test_disaggregated_vocab_mapping_is_provider_owned(self):
@@ -162,7 +353,9 @@ class ApplicationCompositionTest(unittest.TestCase):
         self.assertNotEqual(original, changed)
 
     def test_model_resume_provenance_records_resolved_capture_layers(self):
-        from specforge.training.assembly import _model_resume_provenance
+        from specforge.training.provenance import (
+            model_resume_provenance as _model_resume_provenance,
+        )
 
         config = Config.model_validate(_payload())
         provenance = _model_resume_provenance(

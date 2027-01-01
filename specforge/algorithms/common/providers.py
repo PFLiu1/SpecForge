@@ -122,50 +122,10 @@ def checkpoint_key_fingerprint(model: Any, keys: Iterable[str]) -> str:
 
 
 @dataclass(frozen=True)
-class TargetDerivedDraftDefaults:
-    """Defaults used when a target config generates a draft config.
-
-    ``populate`` is the algorithm-owned seam for derived values such as
-    DFlash target-layer IDs.  Reading a config and resolving its model/config
-    class remain responsibilities of ``DraftModelRegistry``.
-    """
-
-    model_type: str
-    num_hidden_layers: int
-    draft_vocab_size: int | None = None
-    populate: Factory | None = None
-
-    def __post_init__(self) -> None:
-        _non_empty(self.model_type, field_name="model_type")
-        if (
-            isinstance(self.num_hidden_layers, bool)
-            or not isinstance(self.num_hidden_layers, int)
-            or self.num_hidden_layers <= 0
-        ):
-            raise ValueError("num_hidden_layers must be a positive integer")
-        if self.draft_vocab_size is not None and (
-            isinstance(self.draft_vocab_size, bool)
-            or not isinstance(self.draft_vocab_size, int)
-            or self.draft_vocab_size <= 0
-        ):
-            raise ValueError("draft_vocab_size must be a positive integer or None")
-        if self.populate is not None and not callable(self.populate):
-            raise TypeError("populate must be callable or None")
-
-
-@dataclass(frozen=True)
 class DraftConfigProvider:
-    """Algorithm policy around a registered draft architecture.
-
-    This object does not contain a model/config class and does not load a
-    config.  It supplies algorithm-specific generation and override behavior
-    to the composition root after ``DraftModelRegistry`` resolves the class.
-    """
+    """Architecture accepted by the resolved canonical runtime."""
 
     architecture: str
-    target_defaults: TargetDerivedDraftDefaults | None = None
-    expected_auto_map_model: str | None = None
-    apply_overrides: Factory | None = None
     compatible_architectures: FrozenSet[str] | None = None
 
     def __post_init__(self) -> None:
@@ -184,23 +144,16 @@ class DraftConfigProvider:
                     "architecture must be included in compatible_architectures"
                 )
         object.__setattr__(self, "compatible_architectures", compatible)
-        if self.expected_auto_map_model is not None:
-            _non_empty(
-                self.expected_auto_map_model,
-                field_name="expected_auto_map_model",
-            )
-        if self.apply_overrides is not None and not callable(self.apply_overrides):
-            raise TypeError("apply_overrides must be callable or None")
 
 
 @dataclass(frozen=True)
 class StepRuntimeConfig(Mapping[str, Any]):
     """Resolved step options and checkpoint policy for one training run.
 
-    The mapping interface exposes only strategy constructor options, so the
-    existing runtime builders can forward this object through their
-    ``strategy_kwargs`` seam. ``Trainer`` additionally reads the immutable
-    checkpoint metadata carried alongside those options.
+    The mapping interface exposes only the step options, which the resume
+    contract records. The runtime builders forward this object through their
+    ``strategy_kwargs`` argument; ``Trainer`` reads the immutable checkpoint
+    metadata carried alongside the options.
     """
 
     options: Mapping[str, Any]
@@ -279,88 +232,6 @@ class StepRuntimeConfig(Mapping[str, Any]):
 
 
 @dataclass(frozen=True)
-class StepProvider:
-    """Factories and persistence hooks for one algorithm's training step."""
-
-    build: Factory
-    options: Factory
-    resume_contract: Factory
-    allowed_missing_checkpoint_keys: Factory
-    uses_external_target_head: bool
-
-    def __post_init__(self) -> None:
-        _factories_are_callable(
-            (
-                ("build", self.build),
-                ("options", self.options),
-                ("resume_contract", self.resume_contract),
-                (
-                    "allowed_missing_checkpoint_keys",
-                    self.allowed_missing_checkpoint_keys,
-                ),
-            )
-        )
-        if not isinstance(self.uses_external_target_head, bool):
-            raise TypeError("uses_external_target_head must be a bool")
-
-    def bind_runtime(
-        self,
-        config: Any,
-        draft_model: Any,
-        training_model: Any,
-        *,
-        model_provenance: Mapping[str, Any] | None = None,
-    ) -> StepRuntimeConfig:
-        """Resolve algorithm checkpoint semantics against the live model."""
-
-        options = self.options(config)
-        if not isinstance(options, Mapping):
-            raise TypeError(
-                "step options must return a mapping, got " f"{type(options).__name__}"
-            )
-        provider_contract = self.resume_contract(config, draft_model, training_model)
-        if not isinstance(provider_contract, Mapping):
-            raise TypeError(
-                "step resume_contract must return a mapping, got "
-                f"{type(provider_contract).__name__}"
-            )
-        resume_contract = dict(provider_contract)
-        reserved = {
-            STEP_OPTIONS_CONTRACT_KEY,
-            MODEL_PROVENANCE_CONTRACT_KEY,
-            OMITTED_STATE_FINGERPRINT_CONTRACT_KEY,
-        } & resume_contract.keys()
-        if reserved:
-            raise ValueError(
-                "provider resume_contract uses runtime-owned fields: "
-                f"{sorted(reserved)}"
-            )
-        resume_contract[STEP_OPTIONS_CONTRACT_KEY] = tuple(
-            (key, options[key]) for key in sorted(options)
-        )
-        if model_provenance is not None:
-            resume_contract[MODEL_PROVENANCE_CONTRACT_KEY] = tuple(
-                (key, model_provenance[key]) for key in sorted(model_provenance)
-            )
-        allowed_missing = frozenset(
-            self.allowed_missing_checkpoint_keys(
-                config,
-                draft_model,
-                training_model,
-            )
-        )
-        if allowed_missing:
-            resume_contract[OMITTED_STATE_FINGERPRINT_CONTRACT_KEY] = (
-                checkpoint_key_fingerprint(draft_model, allowed_missing)
-            )
-        return StepRuntimeConfig(
-            options=options,
-            resume_contract=resume_contract,
-            allowed_missing_checkpoint_keys=allowed_missing,
-        )
-
-
-@dataclass(frozen=True)
 class ModelProvider:
     """Algorithm-owned model assembly hooks.
 
@@ -369,44 +240,37 @@ class ModelProvider:
     """
 
     draft_config: DraftConfigProvider
-    build_draft: Factory
-    build_training_model: Factory
     resolve_capture_layers: Factory
     minimum_loss_tokens: Factory
-    needs_input_tools: Factory
-    default_dataloader_num_workers: int
-    allow_missing_warm_start_embedding: bool = False
+    default_dataloader_num_workers: int | None
+    build_bundle: Factory
     loss_mask_filter: Factory | None = None
 
     def __post_init__(self) -> None:
+        _factories_are_callable((("build_bundle", self.build_bundle),))
         if not isinstance(self.draft_config, DraftConfigProvider):
             raise TypeError("draft_config must be a DraftConfigProvider")
         _factories_are_callable(
             (
-                ("build_draft", self.build_draft),
-                ("build_training_model", self.build_training_model),
                 ("resolve_capture_layers", self.resolve_capture_layers),
                 ("minimum_loss_tokens", self.minimum_loss_tokens),
-                ("needs_input_tools", self.needs_input_tools),
             )
         )
-        if (
+        if self.default_dataloader_num_workers is not None and (
             isinstance(self.default_dataloader_num_workers, bool)
             or not isinstance(self.default_dataloader_num_workers, int)
             or self.default_dataloader_num_workers < 0
         ):
             raise ValueError(
-                "default_dataloader_num_workers must be a non-negative integer"
+                "default_dataloader_num_workers must be a non-negative integer or None"
             )
-        if not isinstance(self.allow_missing_warm_start_embedding, bool):
-            raise TypeError("allow_missing_warm_start_embedding must be a bool")
         if self.loss_mask_filter is not None and not callable(self.loss_mask_filter):
             raise TypeError("loss_mask_filter must be callable or None")
 
 
 @dataclass(frozen=True)
 class OfflineCaptureLayout:
-    """Map one generic local capture onto the persisted offline schema.
+    """Map generic captured tensors onto the persisted offline schema.
 
     Local capture always exposes the same four per-sample sources:
     ``input_ids``, ``loss_mask``, ``aux_hidden_states``, and
@@ -419,10 +283,11 @@ class OfflineCaptureLayout:
     aux_feature: str | None
     last_hidden_feature: str | None
     passthrough: Tuple[Tuple[str, str], ...]
+    mtp_hidden_feature: str | None = None
 
     def __post_init__(self) -> None:
         _non_empty(self.capture_method, field_name="capture_method")
-        for field_name in ("aux_feature", "last_hidden_feature"):
+        for field_name in ("aux_feature", "last_hidden_feature", "mtp_hidden_feature"):
             value = getattr(self, field_name)
             if value is not None:
                 _non_empty(value, field_name=field_name)
@@ -453,6 +318,8 @@ class OfflineCaptureLayout:
             names.append(self.aux_feature)
         if self.last_hidden_feature is not None:
             names.append(self.last_hidden_feature)
+        if self.mtp_hidden_feature is not None:
+            names.append(self.mtp_hidden_feature)
         return tuple(names)
 
     def materialize(self, sources: Mapping[str, Any]) -> dict[str, Any]:
@@ -463,6 +330,8 @@ class OfflineCaptureLayout:
             mappings.append((self.aux_feature, "aux_hidden_states"))
         if self.last_hidden_feature is not None:
             mappings.append((self.last_hidden_feature, "last_hidden_states"))
+        if self.mtp_hidden_feature is not None:
+            mappings.append((self.mtp_hidden_feature, "mtp_hidden_states"))
 
         record = {}
         for feature_name, source_key in mappings:
@@ -517,13 +386,28 @@ class ServerCaptureLayout:
     last_hidden_feature: str | None
     passthrough: Tuple[Tuple[str, str, Tuple[int, ...]], ...]
     attention_mask_feature: str | None = None
-    extra_artifacts: Tuple[Tuple[str, str], ...] = ()
+    mtp_hidden_feature: str | None = None
+
+    extra_artifacts: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
+        artifacts = dict(self.extra_artifacts)
+        if artifacts and (
+            set(artifacts) != {"target_keys", "target_values"}
+            or len(self.extra_artifacts) != 2
+        ):
+            raise ValueError(
+                "capture requires exactly one target_keys and target_values pair"
+            )
+        if len(set(artifacts.values())) != len(artifacts):
+            raise ValueError("extra artifacts require distinct features")
+        for artifact, feature in self.extra_artifacts:
+            _non_empty(feature, field_name="extra feature")
         for field_name in (
             "aux_feature",
             "last_hidden_feature",
             "attention_mask_feature",
+            "mtp_hidden_feature",
         ):
             value = getattr(self, field_name)
             if value is not None:
@@ -540,15 +424,6 @@ class ServerCaptureLayout:
                     "passthrough trailing shapes must contain non-negative integers"
                 )
         object.__setattr__(self, "passthrough", passthrough)
-        extras = tuple(self.extra_artifacts)
-        for artifact, feature in extras:
-            _non_empty(artifact, field_name="extra artifact")
-            _non_empty(feature, field_name="extra artifact feature")
-            if artifact in {"aux", "last_hidden"}:
-                raise ValueError("extra artifacts cannot override aux or last_hidden")
-        if len({artifact for artifact, _ in extras}) != len(extras):
-            raise ValueError("extra artifact names must be unique")
-        object.__setattr__(self, "extra_artifacts", extras)
 
     @property
     def emitted_features(self) -> FrozenSet[str]:
@@ -562,11 +437,12 @@ class ServerCaptureLayout:
                         self.aux_feature,
                         self.last_hidden_feature,
                         self.attention_mask_feature,
+                        self.mtp_hidden_feature,
                     )
                     if feature is not None
                 ),
+                *(feature for _, feature in self.extra_artifacts),
                 *(feature for feature, _payload, _shape in self.passthrough),
-                *(feature for _artifact, feature in self.extra_artifacts),
             )
         )
 
@@ -578,6 +454,10 @@ class ServerStreamingProvider:
     ``build_input_adapter`` is deliberately modality-neutral. Text providers
     can leave it unset; the current runtime does not support VLM registration
     or media requests.
+
+    ``build_sample_transform(config, topology)`` optionally constructs a
+    rank-local per-sample transform (such as sequence-parallel sharding)
+    applied after fetching each captured sample and before collation.
 
     ``select_layout(config)`` optionally narrows ``layout`` for one run, for
     example to stop requesting a diagnostics-only artifact.  It may only drop
@@ -591,6 +471,7 @@ class ServerStreamingProvider:
     layout: ServerCaptureLayout
     build_collator: Factory
     build_input_adapter: Factory | None = None
+    build_sample_transform: Factory | None = None
     select_layout: Factory | None = None
 
     def __post_init__(self) -> None:
@@ -609,6 +490,10 @@ class ServerStreamingProvider:
             self.build_input_adapter
         ):
             raise TypeError("build_input_adapter must be callable or None")
+        if self.build_sample_transform is not None and not callable(
+            self.build_sample_transform
+        ):
+            raise TypeError("build_sample_transform must be callable or None")
         if self.select_layout is not None and not callable(self.select_layout):
             raise TypeError("select_layout must be callable or None")
 
@@ -633,13 +518,24 @@ class ServerStreamingProvider:
             )
         return adapter
 
+    def create_sample_transform(self, config: Any, topology: Any):
+        """Construct an optional rank-local transform for captured samples."""
+
+        if self.build_sample_transform is None:
+            return None
+        transform = self.build_sample_transform(config, topology)
+        if transform is not None and not callable(transform):
+            raise TypeError(
+                "build_sample_transform must return a callable transform or None"
+            )
+        return transform
+
 
 @dataclass(frozen=True)
 class AlgorithmProviders:
     """Executable providers paired with one pure ``AlgorithmSpec``."""
 
     algorithm_name: str
-    step: StepProvider
     model: ModelProvider
     offline: Tuple[OfflineDataProvider, ...] = ()
     server_streaming: Tuple[ServerStreamingProvider, ...] = ()
@@ -647,8 +543,6 @@ class AlgorithmProviders:
 
     def __post_init__(self) -> None:
         _non_empty(self.algorithm_name, field_name="algorithm_name")
-        if not isinstance(self.step, StepProvider):
-            raise TypeError("step must be a StepProvider")
         if not isinstance(self.model, ModelProvider):
             raise TypeError("model must be a ModelProvider")
         offline = tuple(self.offline)
@@ -816,6 +710,11 @@ def resolve_server_capture_layout(
         layout = provider.select_layout(config)
         if not isinstance(layout, ServerCaptureLayout):
             raise TypeError("select_layout must return a ServerCaptureLayout")
+        if (
+            layout.extra_artifacts
+            and layout.extra_artifacts != provider.layout.extra_artifacts
+        ):
+            raise ValueError("select_layout must preserve extra artifact mappings")
         added = layout.emitted_features - provider.layout.emitted_features
         if added:
             raise ValueError(
@@ -826,6 +725,7 @@ def resolve_server_capture_layout(
             "aux_feature",
             "last_hidden_feature",
             "attention_mask_feature",
+            "mtp_hidden_feature",
         ):
             selected = getattr(layout, field_name)
             if selected is not None and selected != getattr(
@@ -866,9 +766,7 @@ __all__ = [
     "ServerCaptureLayout",
     "ServerInputAdapter",
     "ServerStreamingProvider",
-    "StepProvider",
     "StepRuntimeConfig",
-    "TargetDerivedDraftDefaults",
     "checkpoint_key_fingerprint",
     "make_registration",
     "resolve_server_capture_layout",

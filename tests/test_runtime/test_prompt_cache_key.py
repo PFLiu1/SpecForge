@@ -10,6 +10,8 @@ from specforge.training.assembly import _prompt_cache_key
 
 def _cache_config(path: str):
     return SimpleNamespace(
+        draft="specforge/config/draft/presets/llama3-8B-eagle3.yaml",
+        initialization=None,
         data=SimpleNamespace(
             prompts_path="",
             train_data_path=path,
@@ -18,16 +20,13 @@ def _cache_config(path: str):
             is_preformatted=False,
             train_only_last_turn=False,
             max_prompts=None,
+            media_kinds=[],
         ),
         model=SimpleNamespace(
             target_model_path="org/target-model",
-            draft_model_config="configs/draft.json",
-            draft_checkpoint_path=None,
-            draft_num_hidden_layers=None,
-            draft_block_size=None,
             input_modality="text",
         ),
-        training=SimpleNamespace(strategy="eagle3"),
+        training=SimpleNamespace(objective="eagle3"),
     )
 
 
@@ -42,6 +41,36 @@ class TestPromptCacheKey(unittest.TestCase):
             second = _prompt_cache_key(config)
 
         self.assertNotEqual(first, second)
+
+    def test_does_not_track_weight_initialization(self):
+        # A resume clears `initialization`; the prompts it needs are the same.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "prompts.jsonl")
+            path.write_text('{"text":"same"}\n', encoding="utf-8")
+            config = _cache_config(str(path))
+            started = _prompt_cache_key(config)
+            config.initialization = SimpleNamespace(
+                model_dump=lambda: {"checkpoint": "weights"}
+            )
+            self.assertEqual(_prompt_cache_key(config), started)
+
+    def test_tracks_enabled_media_kinds_independent_of_list_order(self):
+        """Rows cached without a kind would keep no reference to its media."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "prompts.jsonl")
+            path.write_text('{"text":"same"}\n', encoding="utf-8")
+            config = _cache_config(str(path))
+            keys = {}
+            for label, kinds in (
+                ("none", []),
+                ("image", ["image"]),
+                ("iv", ["image", "video"]),
+                ("vi", ["video", "image"]),
+            ):
+                config.data.media_kinds = kinds
+                keys[label] = _prompt_cache_key(config)
+        self.assertEqual(keys["iv"], keys["vi"])
+        self.assertEqual(len({keys["none"], keys["image"], keys["iv"]}), 3)
 
     def test_tracks_tokenizer_chat_template(self):
         with tempfile.TemporaryDirectory() as tmp:

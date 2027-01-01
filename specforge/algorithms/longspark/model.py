@@ -1,15 +1,10 @@
-"""LongSpark objective, training wrapper and train strategy."""
-
-import hashlib
+"""LongSpark objective and training wrapper."""
 
 import torch
-import torch.distributed as dist
 from torch import nn
 from torch.nn import functional as F
 
-from specforge.training.strategies.base import DraftTrainStrategy, StepOutput
 
-from . import FEATURES
 from .sampling import sample_anchors
 
 
@@ -184,66 +179,3 @@ class LongSparkTrainingModel(nn.Module):
             l1_weight=self.l1_weight,
             gamma=self.gamma,
         )
-
-
-class LongSparkTrainStrategy(DraftTrainStrategy):
-    name = "longspark"
-    required_features = set(FEATURES)
-
-    def __init__(self, model, *, seed=0):
-        self.model = model
-        self.seed = seed
-
-    def trainable_module(self):
-        return self.model
-
-    def forward_loss(self, batch, ctx=None):
-        self.validate_batch(batch)
-        device = next(self.model.parameters()).device
-        tensors = {
-            key: batch.tensors[key].to(device, non_blocking=True) for key in FEATURES
-        }
-        if self.model.training and (ctx is None or ctx.epoch_microstep is None):
-            raise ValueError(
-                "LongSpark requires epoch/microstep context for reproducible anchors"
-            )
-        rank = dist.get_rank() if dist.is_initialized() else 0
-        epoch = ctx.epoch if ctx is not None else 0
-        microstep = ctx.epoch_microstep if ctx is not None else None
-        seed_parts = f"{self.seed}:{epoch}:{rank}:{microstep or 0}".encode("ascii")
-        seed = int.from_bytes(hashlib.sha256(seed_parts).digest()[:8], "big") & (
-            (1 << 63) - 1
-        )
-        generator = torch.Generator(device=device).manual_seed(seed)
-        numerator, denominator, ratios = self.model(
-            **tensors, anchor_generator=generator
-        )
-        # Normalize across DP ranks for each micro-batch, then average over
-        # gradient accumulation (rather than normalizing once per optimizer
-        # step, which would reweight shorter rows).
-        global_denominator = denominator.detach().clone()
-        world_size = 1
-        # Evaluation shards can have unequal lengths. The evaluator reduces
-        # additive metrics after each rank finishes; never introduce an
-        # extra per-batch collective into that path.
-        if self.model.training and dist.is_initialized():
-            world_size = dist.get_world_size()
-            if world_size > 1:
-                dist.all_reduce(global_denominator)
-        loss = world_size * numerator / global_denominator.clamp_min(1.0)
-        # Report the token-weighted loss alongside the per-micro-batch loss
-        # that is actually optimized.
-        ratios["loss"] = (numerator.detach(), denominator)
-        ratios["optimizer_loss"] = (loss.detach(), denominator.new_ones(()))
-        return StepOutput(
-            loss=loss,
-            metrics={},
-            ratio_metrics=ratios,
-        )
-
-    def checkpoint_state_filter(self, state_dict):
-        return {
-            key.removeprefix("draft_model."): value
-            for key, value in state_dict.items()
-            if key.startswith("draft_model.")
-        }

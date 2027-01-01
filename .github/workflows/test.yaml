@@ -3,6 +3,9 @@ name: PR Test
 on:
   pull_request:
     branches: [ main ]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore:
+      - 'docs/**'
   workflow_dispatch:
 
 concurrency:
@@ -13,24 +16,7 @@ permissions:
   contents: read
 
 jobs:
-  cleanup-runner:
-    if: (github.repository == 'sgl-project/SpecForge' || github.event_name == 'pull_request') &&
-        github.event.pull_request.draft == false
-    runs-on: [self-hosted]
-    concurrency:
-      group: specforge-gpu-ci
-      cancel-in-progress: false
-      queue: max
-    timeout-minutes: 5
-    steps:
-      # Job containers need a fresh Docker network before any container step can
-      # run, so stale networks must be pruned in a host-side prerequisite job.
-      - name: Prune stale Docker networks
-        shell: bash
-        run: docker network prune --force --filter "until=1h"
-
   unit-test:
-    needs: cleanup-runner
     if: (github.repository == 'sgl-project/SpecForge' || github.event_name == 'pull_request') &&
         github.event.pull_request.draft == false
     runs-on: [self-hosted]
@@ -39,7 +25,7 @@ jobs:
       cancel-in-progress: false
       queue: max
     container:
-      image: lmsysorg/sglang:v0.5.18-cu130 # we lock to this version to avoid repeated docker pull
+      image: lmsysorg/sglang:v0.5.18-cu130 # CUDA build-toolchain base; the venvs install the pinned SGLang revision below
       options: --gpus all --shm-size=2g --rm -v /dev/shm --privileged --pid=host
     # The self-hosted runner exports HTTP(S)_PROXY into the container but no
     # longer a NO_PROXY, so local requests (sglang's own warmup to 127.0.0.1)
@@ -47,13 +33,25 @@ jobs:
     # instead of relying on the runner's environment. (Actions env keys are
     # case-insensitive, so no separate no_proxy; Python reads either case.)
     env:
+      PYTEST_ADDOPTS: ''
       NO_PROXY: localhost,127.0.0.1,::1
       # v2 deliberately ignores the legacy venv cache with stale dist-info files.
       SPECFORGE_CI_CACHE: /github/home/specforge-ci-v2
+      TORCH_VERSION: 2.14.1
       FLASH_ATTN_VERSION: 2.8.3.post2
+      # Both CI environments need the plugin's forward-observer/completion APIs.
+      SGLANG_COMMIT: c19e9c7d19a873498c4fee1d789596c1a2b6e6f0
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+
+      # checkout@v4 whitelists the workspace only in its own temporary git
+      # config; later steps that build the package with --no-build-isolation
+      # invoke git again (setuptools-scm's file finder) and fail with
+      # "detected dubious ownership" on this self-hosted container.
+      - name: Trust the workspace for later git calls
+        shell: bash
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       # Cancelled or timed-out runs can leave processes behind which keep GPU
       # memory allocated and make this run OOM. --pid=host above is what makes
@@ -64,57 +62,67 @@ jobs:
         run: bash .github/workflows/scripts/kill_gpu_procs.sh
 
       - name: Restore cache
-        run: |
-          if [ -d /github/home/cache ] && [ ! -z "$(ls -A /github/home/cache/)" ]; then
-            cp -p -r /github/home/cache ./
-          fi
-
-          if [ -d "$SPECFORGE_CI_CACHE/sf" ]; then
-            rm -rf sf
-            cp -a "$SPECFORGE_CI_CACHE/sf" sf
-          fi
+        shell: bash
+        run: bash .github/workflows/scripts/ci_cache.sh restore
 
       - name: Remove flashinfer # this is needed to avoid flashinfer jit compilation makes the program hang
         run: |
           rm -rf /github/home/.cache/flashinfer
 
+      - name: Install capture server Rust toolchain
+        if: env.CI_ENV_HIT != '1'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          # Pinned SGLang revision's rust/rust-toolchain.toml requirement.
+          toolchain: "1.92"
+
       - name: Install dependencies
         shell: bash
         run: |
-          # if sf venv does not exist, create it
-          if [ ! -d sf ]; then
-            uv venv sf -p 3.11
+          if [ "${CI_ENV_HIT:-0}" = "1" ]; then
+            uv pip install --python "$CI_VENV_ROOT/sf/bin/python" --no-deps --no-build-isolation .
+            exit 0
           fi
-          source sf/bin/activate
-          uv pip install wheel setuptools psutil packaging ninja
-          uv pip install torch==2.13.0 --index-url https://download.pytorch.org/whl/cu130
-          uv pip install -v . --prerelease=allow
-          # SGLang 0.5.18 installs cubin separately and requires it to match
-          # flashinfer-python; replace the 0.6.12 copy in cached venvs.
-          uv pip install flashinfer-cubin==0.6.17 --index-url https://flashinfer.ai/whl
+          if [ ! -d "$CI_VENV_ROOT/sf" ]; then
+            uv venv --relocatable "$CI_VENV_ROOT/sf" -p 3.11
+          fi
+          uv pip install --python "$CI_VENV_ROOT/sf/bin/python" wheel setuptools setuptools-rust setuptools-scm psutil packaging ninja 'pytest>=9,<10'
+          uv pip install --python "$CI_VENV_ROOT/sf/bin/python" "torch==${TORCH_VERSION}" --index-url https://download.pytorch.org/whl/cu130
+          uv pip install --python "$CI_VENV_ROOT/sf/bin/python" -v . --no-build-isolation --prerelease=allow \
+            "sglang @ git+https://github.com/sgl-project/sglang.git@${SGLANG_COMMIT}#subdirectory=python"
+          uv pip install --python "$CI_VENV_ROOT/sf/bin/python" --no-deps plugins/sglang-spec-capture
           # The live server-capture gate needs the Mooncake client AND the
           # mooncake_master console script; the isolated venv cannot see the
           # container's site-packages. cu130 image -> the cuda13 wheel.
-          uv pip install mooncake-transfer-engine-cuda13
+          uv pip install --python "$CI_VENV_ROOT/sf/bin/python" mooncake-transfer-engine-cuda13
+
+      - name: Install pinned plugin capture environment
+        if: env.CI_ENV_HIT != '1'
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          if [ ! -d "$CI_VENV_ROOT/sf-capture" ]; then
+            uv venv --relocatable "$CI_VENV_ROOT/sf-capture" -p 3.12
+          fi
+          # Use the same CI-owned revision as sf, with ordinary cache reuse.
+          uv pip install --python "$CI_VENV_ROOT/sf-capture/bin/python" wheel setuptools setuptools-rust setuptools-scm
+          uv pip install --python "$CI_VENV_ROOT/sf-capture/bin/python" "torch==${TORCH_VERSION}" --index-url https://download.pytorch.org/whl/cu130
+          uv pip install --python "$CI_VENV_ROOT/sf-capture/bin/python" --no-build-isolation --prerelease=allow \
+            "sglang @ git+https://github.com/sgl-project/sglang.git@${SGLANG_COMMIT}#subdirectory=python" mooncake-transfer-engine-cuda13
+          uv pip install --python "$CI_VENV_ROOT/sf-capture/bin/python" --no-deps plugins/sglang-spec-capture
+          "$CI_VENV_ROOT/sf-capture/bin/python" -c 'from sglang.srt.model_executor.forward_observer import ForwardObserver; from sglang.srt.managers.deferred_output import ResponseCompletion'
 
       - name: Ensure FlashAttention ABI
         timeout-minutes: 30
         shell: bash
         run: |
-          source sf/bin/activate
+          export VIRTUAL_ENV="$CI_VENV_ROOT/sf"
+          export PATH="$VIRTUAL_ENV/bin:$PATH"
           bash .github/workflows/scripts/ensure_flash_attention.sh
 
       - name: Save dependency cache
         shell: bash
-        run: |
-          # Publish a complete snapshot, never merge into the previous venv.
-          # Save before tests so a test failure does not discard a valid FA build.
-          mkdir -p "$SPECFORGE_CI_CACHE"
-          staging=$(mktemp -d "$SPECFORGE_CI_CACHE/sf.XXXXXX")
-          trap 'rm -rf "$staging"' EXIT
-          cp -a sf "$staging/sf"
-          rm -rf "${SPECFORGE_CI_CACHE:?}/sf"
-          mv "$staging/sf" "$SPECFORGE_CI_CACHE/sf"
+        run: bash .github/workflows/scripts/ci_cache.sh commit
 
       - name: Run live server-capture numerics gate
         timeout-minutes: 15
@@ -124,18 +132,21 @@ jobs:
         run: |
           source sf/bin/activate
           export PYTHONPATH=$PWD
-          bash scripts/apply_sglang_spec_capture_patch.sh
+          export SPECFORGE_SERVER_CAPTURE=plugin
+          export SPECFORGE_CAPTURE_GATE_SERVER_PYTHON="$PWD/sf-capture/bin/python"
           python -c 'import importlib.util, shutil, torch; assert torch.cuda.is_available(), "live capture gate requires CUDA"; assert importlib.util.find_spec("mooncake.store"), "live capture gate requires mooncake.store"; assert shutil.which("mooncake_master") or __import__("os").environ.get("MOONCAKE_MASTER_SERVER_ADDR"), "live capture gate requires mooncake_master"'
-          python -m unittest tests.test_runtime.test_server_capture_gate -v
+          python -m pytest -s tests/test_runtime/test_server_capture_gate.py -v
 
-      - name: Run Liger kernel tests
+      - name: Validate canonical SGLang exports
         timeout-minutes: 10
         shell: bash
+        env:
+          SPECFORGE_SGLANG_EXPORT_TESTS: "1"
+          TORCHDYNAMO_DISABLE: "1"
         run: |
           source sf/bin/activate
           export PYTHONPATH=$PWD
-          # test_training is not a package, so discovery does not collect it.
-          python -m unittest tests.test_training.test_liger_kernel -v
+          python -m pytest tests/test_checkpoint/test_native_presets.py tests/test_checkpoint/test_sglang_export.py tests/test_checkpoint/test_sglang_compatibility.py -v
 
       - name: Run test
         timeout-minutes: 45
@@ -143,8 +154,25 @@ jobs:
         run: |
           source sf/bin/activate
           export PYTHONPATH=$PWD
-          python -m unittest discover -s ./tests -p "test_*.py" -v
+          python -m tests.ci.run_suite --workers 4
 
-      - name: Save cache
+      - name: Test optional TPU plugin
+        shell: bash
         run: |
-          cp -p -r cache /github/home/
+          source sf/bin/activate
+          trap 'uv pip uninstall specforge-tpu >/dev/null 2>&1 || true' EXIT
+          uv pip install --no-deps ./plugins/specforge-tpu
+          python -m pytest -c pyproject.toml plugins/specforge-tpu/tests -v
+
+      # Keep Docker's bridge network pool clear without a separate prerequisite
+      # job (which previously caused double-queueing on the single GPU runner).
+      - name: Prune stale Docker networks
+        if: always()
+        shell: bash
+        run: |
+          if command -v docker >/dev/null 2>&1; then
+            docker network prune --force --filter "until=1h" || true
+          elif [ -S /var/run/docker.sock ]; then
+            curl --unix-socket /var/run/docker.sock -fsSL -X POST \
+              'http://localhost/networks/prune?filters=%7B%22until%22%3A%5B%221h%22%5D%7D' >/dev/null || true
+          fi

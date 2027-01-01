@@ -240,18 +240,28 @@ class AlgorithmCapabilities:
     supports_compact_teacher: bool = False
     supports_trim_loss_positions: bool = False
     supports_vocab_mapping: bool = False
-    allows_aux_layer_override: bool = False
-    #: ``training.dflash_teacher_metrics=false`` can drop the teacher-only
-    #: final hidden state from the streaming capture.
-    supports_teacher_metrics_opt_out: bool = False
     #: The draft builder wires ``model.use_liger_kernel`` into its modules.
     supports_liger_kernel: bool = False
+    #: Supervised predictions never depend on prompt embeddings at media
+    #: placeholders.
+    supports_media: bool = False
+    varlen_attention_backends: FrozenSet[str] = frozenset()
 
     def __post_init__(self) -> None:
         attention_backends = _normalized_names(
             self.attention_backends,
             field_name="attention_backends",
         )
+        varlen = _normalized_names(
+            self.varlen_attention_backends,
+            field_name="varlen_attention_backends",
+            allow_empty=True,
+        )
+        if not varlen <= attention_backends:
+            raise ValueError(
+                "varlen_attention_backends must be a subset of attention_backends"
+            )
+        object.__setattr__(self, "varlen_attention_backends", varlen)
         if self.required_batch_size is not None and (
             isinstance(self.required_batch_size, bool)
             or not isinstance(self.required_batch_size, int)
@@ -262,9 +272,8 @@ class AlgorithmCapabilities:
             "supports_compact_teacher",
             "supports_trim_loss_positions",
             "supports_vocab_mapping",
-            "allows_aux_layer_override",
-            "supports_teacher_metrics_opt_out",
             "supports_liger_kernel",
+            "supports_media",
         ):
             if not isinstance(getattr(self, field_name), bool):
                 raise TypeError(f"{field_name} must be a bool")

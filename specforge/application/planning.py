@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import warnings
+from collections.abc import Mapping
+
 from specforge.algorithms.contracts import FeatureMode
 from specforge.algorithms.registry import AlgorithmRegistration
 from specforge.config import Config
+from specforge.config.schema import LossExecutionConfig
 
 
 def _feature_mode(cfg: Config) -> FeatureMode:
@@ -37,40 +41,6 @@ def _validate_feature_provider(
         algorithm.providers.server_streaming_for(modality)
 
 
-def _validate_draft_options(
-    cfg: Config,
-    algorithm: AlgorithmRegistration,
-) -> None:
-    requirement = algorithm.spec.draft
-    provider = algorithm.providers.model.draft_config
-    if (
-        not cfg.model.draft_model_config
-        and not cfg.model.draft_checkpoint_path
-        and provider.target_defaults is None
-    ):
-        raise ValueError(
-            f"training.strategy={algorithm.name!r} requires "
-            "model.draft_model_config; automatic target-derived configs are "
-            "not registered for this algorithm"
-        )
-
-    overrides = {
-        "num_hidden_layers": cfg.model.draft_num_hidden_layers,
-        "block_size": cfg.model.draft_block_size,
-    }
-    fixed_values = dict(requirement.fixed_override_values)
-    for name, value in overrides.items():
-        if value is not None and name not in requirement.supported_overrides:
-            raise ValueError(
-                f"algorithm {algorithm.name!r} does not support " f"model.draft_{name}"
-            )
-        if value is not None and name in fixed_values and value != fixed_values[name]:
-            raise ValueError(
-                f"algorithm {algorithm.name!r} requires model.draft_{name}="
-                f"{fixed_values[name]} or no override"
-            )
-
-
 def _validate_algorithm_capabilities(
     cfg: Config,
     algorithm: AlgorithmRegistration,
@@ -84,8 +54,38 @@ def _validate_algorithm_capabilities(
             f"{training.attention_backend!r}; supported: "
             f"{sorted(capabilities.attention_backends)}"
         )
+    varlen = training.batching == "varlen"
+    if varlen:
+        if not capabilities.varlen_attention_backends:
+            raise ValueError(
+                f"algorithm {algorithm.name!r} does not support "
+                "training.batching=varlen"
+            )
+        if training.attention_backend not in capabilities.varlen_attention_backends:
+            raise ValueError(
+                f"algorithm {algorithm.name!r} does not support "
+                f"training.batching=varlen with attention_backend="
+                f"{training.attention_backend!r}; supported: "
+                f"{sorted(capabilities.varlen_attention_backends)}"
+            )
+        if mode is not FeatureMode.OFFLINE:
+            raise ValueError(
+                "training.batching=varlen currently requires offline features "
+                "(data.hidden_states_path)"
+            )
+        if training.attention_backend in ("eager", "sdpa"):
+            tokens = training.batch_size * cfg.data.max_length
+            warnings.warn(
+                f"varlen with attention_backend={training.attention_backend!r} "
+                f"builds a dense mask over up to {tokens} tokens (quadratic "
+                "memory); use fa or flex_attention, or lower batch_size and "
+                "raise accumulation_steps",
+                RuntimeWarning,
+                stacklevel=2,
+            )
     if (
-        capabilities.required_batch_size is not None
+        not varlen
+        and capabilities.required_batch_size is not None
         and training.batch_size != capabilities.required_batch_size
     ):
         raise ValueError(
@@ -93,24 +93,8 @@ def _validate_algorithm_capabilities(
             f"{capabilities.required_batch_size}"
         )
 
-    layers = cfg.model.aux_hidden_state_layer_ids
-    if layers is not None:
-        if not capabilities.allows_aux_layer_override:
-            raise ValueError(
-                f"algorithm {algorithm.name!r} gets capture layers from its draft "
-                "config; model.aux_hidden_state_layer_ids would be ignored"
-            )
-        if (
-            len(layers) != 3
-            or any(isinstance(layer, bool) or layer < 0 for layer in layers)
-            or len(set(layers)) != len(layers)
-        ):
-            raise ValueError(
-                "model.aux_hidden_state_layer_ids must contain exactly three "
-                "distinct non-negative layer ids"
-            )
-
-    if training.compact_teacher and (
+    execution = LossExecutionConfig.model_validate(training.loss.get("execution", {}))
+    if execution.teacher_chunk_size and (
         not capabilities.supports_compact_teacher
         or mode is not FeatureMode.OFFLINE
         or cfg.model.input_modality != "text"
@@ -120,19 +104,10 @@ def _validate_algorithm_capabilities(
             f"mode={mode.value!r}, modality={cfg.model.input_modality!r}"
         )
 
-    if training.trim_loss_positions and not capabilities.supports_trim_loss_positions:
+    if execution.trim and not capabilities.supports_trim_loss_positions:
         raise ValueError(
             f"algorithm {algorithm.name!r} does not support "
-            "training.trim_loss_positions"
-        )
-
-    if (
-        not training.dflash_teacher_metrics
-        and not capabilities.supports_teacher_metrics_opt_out
-    ):
-        raise ValueError(
-            f"algorithm {algorithm.name!r} does not support "
-            "training.dflash_teacher_metrics=false"
+            "training.loss.execution.trim"
         )
 
     # Only an explicit true is an error; the default (None) is auto and is off
@@ -143,6 +118,51 @@ def _validate_algorithm_capabilities(
             "model.use_liger_kernel=true (its draft does not wire Liger "
             "kernels); remove the key or set it to false"
         )
+
+
+def _validate_media(
+    cfg: Config,
+    algorithm: AlgorithmRegistration,
+    mode: FeatureMode,
+) -> None:
+    if not cfg.data.media_kinds:
+        return
+    if mode is not FeatureMode.STREAMING:
+        raise ValueError("data.media_kinds applies to online capture only")
+    if not algorithm.spec.capabilities.supports_media:
+        raise ValueError(
+            f"algorithm {algorithm.name!r} with this draft config does not support "
+            "data.media_kinds: the draft, or its spec_config.mtp conditioning, "
+            "depends on embeddings of the whole prompt, and media placeholders have "
+            "none"
+        )
+    if cfg.training.max_steps is None and cfg.training.total_steps is None:
+        raise ValueError(
+            "data.media_kinds requires training.max_steps or training.total_steps; "
+            "prompts can be skipped after their media expands, so the number of "
+            "prompts does not determine the schedule"
+        )
+    streaming = algorithm.providers.server_streaming_for(cfg.model.input_modality)
+    if streaming.build_input_adapter is not None:
+        raise ValueError(
+            f"algorithm {algorithm.name!r} uses a custom ServerInputAdapter, "
+            "which is incompatible with data.media_kinds"
+        )
+    disaggregated = cfg.deployment.disaggregated
+    if disaggregated:
+        if disaggregated.server_capture_prefix_cache is True:
+            raise ValueError(
+                "deployment.disaggregated.server_capture_prefix_cache=true is "
+                "incompatible with data.media_kinds"
+            )
+        if disaggregated.managed_local is not None and any(
+            (server.prefix_cache_bytes or 0) > 0
+            for server in disaggregated.managed_local.capture_servers
+        ):
+            raise ValueError(
+                "capture_servers[].prefix_cache_bytes > 0 is incompatible with "
+                "data.media_kinds"
+            )
 
 
 def _validate_training_topology(
@@ -175,22 +195,22 @@ def _validate_training_topology(
             )
         if cfg.model.shard_target_output:
             raise ValueError(
-                "model.shard_target_output is unavailable with external server "
-                "capture"
+                "model.shard_target_output is unavailable with external server capture"
             )
-        if (
-            cfg.training.tp_size != 1
-            or cfg.training.sp_ulysses_size != 1
-            or cfg.training.sp_ring_size != 1
-        ):
+        if cfg.training.tp_size != 1:
             raise ValueError(
-                "the disaggregated online consumer uses every trainer rank for "
-                "data parallelism; configure target TP on the external server and "
-                "keep training.tp_size/sp sizes at 1"
+                "the disaggregated online consumer does not implement trainer "
+                "tensor parallelism; configure target TP on the external server "
+                "and keep training.tp_size=1"
             )
 
-    if cfg.training.attention_backend == "usp" and mode is not FeatureMode.OFFLINE:
-        raise ValueError("USP attention currently requires offline features")
+
+def _uses_full_vocabulary(cfg: Config) -> bool:
+    return (
+        isinstance(cfg.draft, Mapping)
+        and cfg.draft.get("vocab_size") is not None
+        and cfg.draft.get("draft_vocab_size") == cfg.draft.get("vocab_size")
+    )
 
 
 def _validate_vocab_mapping(
@@ -202,6 +222,7 @@ def _validate_vocab_mapping(
         cfg.deployment.mode == "disaggregated"
         and mode in algorithm.providers.vocab_mapping_modes
         and not cfg.model.vocab_mapping_path
+        and not _uses_full_vocabulary(cfg)
     ):
         raise ValueError(
             f"algorithm {algorithm.name!r} disaggregated runs require "
@@ -216,15 +237,10 @@ def validate_resolved_run(
 ) -> None:
     """Validate one config against its resolved pure contract and providers."""
 
-    if algorithm.name != cfg.training.strategy:
-        raise ValueError(
-            "resolved algorithm does not match training.strategy: "
-            f"{algorithm.name!r} != {cfg.training.strategy!r}"
-        )
     mode = _feature_mode(cfg)
     _validate_feature_provider(cfg, algorithm, mode)
-    _validate_draft_options(cfg, algorithm)
     _validate_algorithm_capabilities(cfg, algorithm, mode)
+    _validate_media(cfg, algorithm, mode)
     _validate_training_topology(cfg, mode)
     _validate_vocab_mapping(cfg, algorithm, mode)
 
